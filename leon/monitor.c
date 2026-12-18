@@ -130,6 +130,8 @@ static inline void reg_write64(u32 addr, u32 lo, u32 hi)
 #define CIF_FRAMES	(CIF + 0x20)	/* frame counter, goes up at a frame's last line */
 #define CIF_LINE	(CIF + 0x28)	/* 0xFFFF0000 | the sensor's current line */
 #define LCD		0x30FC0000u
+#define LCD_STATE	(LCD + 0x18)	/* bits 12..15: 5 sending, 6 done; low bits count frames */
+#define LCD_BUSY	0x1000u
 #define CAM		0x701DE000u
 #define CAM_ON		(CAM + 0x00)	/* 1: serve the camera */
 #define CAM_LINES	(CAM + 0x04)	/* lines per frame, embedded data included */
@@ -141,6 +143,23 @@ static inline void reg_write64(u32 addr, u32 lo, u32 hi)
 #define CAM_SIZE	(CAM + 0x24)	/* bytes the LCD sends per frame */
 #define CAM_STRIDE	(CAM + 0x28)	/* bytes per line */
 #define CAM_OUTPUT	(CAM + 0x2c)	/* 1: pass the frames on to the Pi */
+#define CAM_MODE	(CAM + 0x30)	/* the sensor mode now (index into the mode blocks) */
+#define CAM_MODES	(CAM + 0x34)	/* number of mode blocks, 0: don't follow mode switches */
+#define CAM_SWITCHES	(CAM + 0x38)	/* mode switches followed */
+#define CAM_ARM		(CAM + 0x3c)	/* 1: arm the CIF at the next blanking (after a switch) */
+#define CAM_OUT_SWITCH	(CAM + 0x40)	/* 1: switch the LCD and transmitter at the next frame */
+#define CAM_SKIPPED	(CAM + 0x44)	/* frames not passed on: the LCD was still sending */
+/*
+ * Mode block m: bytes per line (the receiver's word count), lines (embedded
+ * data included), bytes the LCD sends, bytes per line in memory, buffers 1
+ * and 2, number of CIF writes, number of output writes, then the writes
+ * (address, value): CIF window and DMA size, then the whole output set-up
+ * (D-PHY 2, transmitter, PLL, routing, LCD timing). An address with bit 0
+ * set is a wait until any bit of the value is set (the PLL lock).
+ */
+#define CAM_MODE_BLOCK(m)	(CAM + 0x100 + 0x600 * (m))	/* two fit before RESULT */
+#define MIPI_RX0_HEADER	0x30C00338u	/* last packet header of receiver 0: type << 24 | words << 8 */
+#define CSI2_RAW10	0x2b
 
 #define GRAB_WANTED	1
 #define GRAB_WRITING	2
@@ -150,6 +169,9 @@ static inline void reg_write64(u32 addr, u32 lo, u32 hi)
 #define ACK	0x4F4B4159u
 #define NAK	0x4E4F4E4Fu
 
+BOOT_TEXT u32 apply_writes(u32 list, u32 n);
+BOOT_TEXT void cif_arm(u32 buf);
+BOOT_TEXT void cam_switch(u32 words);
 BOOT_TEXT void cam_poll(void);
 BOOT_TEXT u32 spi_recv(void);
 BOOT_TEXT void spi_send(u32 word);
@@ -162,6 +184,81 @@ __asm__(".section .text.start,\"ax\"\n"
 	" sethi 0x1c0798, %sp\n"
 	" ba monitor_main\n"
 	" nop\n");
+
+/**
+ * @brief Apply @p n register writes (address, value) from @p list; an
+ * address with bit 0 set waits (at most 10^6 reads, about 0.1 s) until the
+ * register has any bit of the value set.
+ *
+ * @return the end of the list
+ */
+u32 apply_writes(u32 list, u32 n)
+{
+	for (; n; n--, list += 8) {
+		u32 addr = reg_read(list), val = reg_read(list + 4);
+
+		if (addr & 1) {
+			for (u32 left = 1000000; left && !(reg_read(addr & ~1u) & val); left--) {
+			}
+		} else {
+			reg_write(addr, val);
+		}
+	}
+	return list;
+}
+
+/** @brief Re-arm the CIF's DMA for one frame into @p buf (Google's 0x80400968). */
+void cif_arm(u32 buf)
+{
+	reg_write(CIF + 0xe0, 0x600);
+	reg_write(CIF + 0xdc, 1);
+	reg_write(CIF + 0xe4, buf);
+	reg_write(CIF + 0xf0, buf);
+	reg_write(CIF + 0x0c, 0xfffff);
+	reg_write(CIF + 0xe0, 0x601);
+}
+
+/**
+ * @brief Follow a sensor mode switch: the Pi changed the sensor's mode (a
+ * full-size photo, and back), which shows as another line length in the
+ * receiver's packet headers. Applies the mode block with that line length:
+ * its CIF writes (window and DMA size), sizes and buffers. The LCD may still
+ * be sending the last frame of the old mode, so its timing and the
+ * transmitter's frame format are switched only before the first frame of
+ * the new mode is sent (#CAM_OUT_SWITCH). The CIF is armed only at the next
+ * blanking of the new mode (#CAM_ARM, see cam_poll()): armed in the middle
+ * of a frame, the first frame would start with whatever line comes next,
+ * and the Pi takes the first frame it gets for its photo. A frame the host
+ * asked for that was being written is asked for again; new ones wait for
+ * mode 0.
+ *
+ * @param words bytes per line in the last header
+ */
+void cam_switch(u32 words)
+{
+	u32 modes = reg_read(CAM_MODES), m, block;
+
+	for (m = 0; m < modes; m++)
+		if (reg_read(CAM_MODE_BLOCK(m)) == words)
+			break;
+	if (m == modes)
+		return;		/* unknown mode: leave everything as it is */
+	block = CAM_MODE_BLOCK(m);
+	reg_write(CIF + 0xe0, 0x600);
+	apply_writes(block + 32, reg_read(block + 24));
+	reg_write(CAM_LINES, reg_read(block + 4));
+	reg_write(CAM_SIZE, reg_read(block + 8));
+	reg_write(CAM_STRIDE, reg_read(block + 12));
+	reg_write(CAM_BUF(1), reg_read(block + 16));
+	reg_write(CAM_BUF(2), reg_read(block + 20));
+	reg_write(CAM_WRITING, reg_read(block + 16));
+	if (reg_read(CAM_GRAB) == GRAB_WRITING)
+		reg_write(CAM_GRAB, GRAB_WANTED);
+	reg_write(CAM_MODE, m);
+	reg_write(CAM_SWITCHES, reg_read(CAM_SWITCHES) + 1);
+	reg_write(CAM_ARM, 1);
+	reg_write(CAM_OUT_SWITCH, 1);
+}
 
 /**
  * @brief Serve the camera: re-arm the CIF after each frame and pass the
@@ -181,15 +278,33 @@ __asm__(".section .text.start,\"ax\"\n"
  * The CIF alternates between buffers 1 and 2. When the host asks for a
  * frame (#CAM_GRAB = 1), the next frame goes into buffer 0 instead, which
  * nothing else writes: the network reads it from there while the camera
- * goes on in buffers 1 and 2.
+ * goes on in buffers 1 and 2. Only in mode 0: buffer 0 has its size.
+ *
+ * The LCD is started only when it is idle; a frame that ends while it is
+ * still sending is not passed on (#CAM_SKIPPED).
+ *
+ * Sensor mode switches are followed with cam_switch().
  */
 void cam_poll(void)
 {
-	u32 frame, done, next, grab, size, stride;
+	u32 frame, done, next, grab, size, stride, header;
 
 	if (!reg_read(CAM_ON))
 		return;
+	header = reg_read(MIPI_RX0_HEADER);
+	if (reg_read(CAM_MODES) && header >> 24 == CSI2_RAW10 &&
+	    ((header >> 8) & 0xffff) != reg_read(CAM_MODE_BLOCK(reg_read(CAM_MODE))))
+		cam_switch((header >> 8) & 0xffff);
 	frame = reg_read(CIF_FRAMES);
+	if (reg_read(CAM_ARM)) {
+		/* first frame after a switch: start at the blanking */
+		if (reg_read(CIF_LINE) == (0xffff0000u | reg_read(CAM_LINES))) {
+			cif_arm(reg_read(CAM_WRITING));
+			reg_write(CAM_SEEN, frame);
+			reg_write(CAM_ARM, 0);
+		}
+		return;
+	}
 	if (frame == reg_read(CAM_SEEN) ||
 	    reg_read(CIF_LINE) != (0xffff0000u | reg_read(CAM_LINES)))
 		return;
@@ -198,22 +313,30 @@ void cam_poll(void)
 	grab = reg_read(CAM_GRAB);
 	if (grab == GRAB_WRITING && done == reg_read(CAM_BUF(0)))
 		grab = GRAB_DONE;
-	if (grab == GRAB_WANTED) {
+	if (grab == GRAB_WANTED && !reg_read(CAM_MODE)) {
 		next = reg_read(CAM_BUF(0));
 		grab = GRAB_WRITING;
 	} else {
 		next = done == reg_read(CAM_BUF(1)) ? reg_read(CAM_BUF(2)) : reg_read(CAM_BUF(1));
 	}
 
-	/* CIF DMA into the next buffer (Google's 0x80400968) */
-	reg_write(CIF + 0xe0, 0x600);
-	reg_write(CIF + 0xdc, 1);
-	reg_write(CIF + 0xe4, next);
-	reg_write(CIF + 0xf0, next);
-	reg_write(CIF + 0x0c, 0xfffff);
-	reg_write(CIF + 0xe0, 0x601);
+	cif_arm(next);
 
-	if (reg_read(CAM_OUTPUT)) {
+	if (reg_read(CAM_OUTPUT) && reg_read(LCD_STATE) & LCD_BUSY) {
+		/*
+		 * The LCD is still sending the previous frame (a full-size frame
+		 * takes about 110 ms): restarting it now would cut that frame
+		 * short, and the Pi would get the pieces of two frames as one.
+		 */
+		reg_write(CAM_SKIPPED, reg_read(CAM_SKIPPED) + 1);
+	} else if (reg_read(CAM_OUTPUT)) {
+		if (reg_read(CAM_OUT_SWITCH)) {
+			/* first frame of a new mode: the LCD is idle, switch it and the transmitter */
+			u32 block = CAM_MODE_BLOCK(reg_read(CAM_MODE));
+
+			apply_writes(block + 32 + 8 * reg_read(block + 24), reg_read(block + 28));
+			reg_write(CAM_OUT_SWITCH, 0);
+		}
 		/* LCD layer off, on with the finished frame, start (0x80403ef8, 0x80403ea4) */
 		size = reg_read(CAM_SIZE);
 		stride = reg_read(CAM_STRIDE);

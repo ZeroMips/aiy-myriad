@@ -67,3 +67,120 @@ Traps found on the way:
 - **SHAVE 0 is not used yet**: during overlapping DMA/compute it ends up running somewhere else or with garbage (only SHAVE 0, cause unknown). With SHAVEs 1-11 everything is exact.
 
 Open: SHAVE 0; hand-written inner loop (now ~2.3 multiplications per cycle, the hardware can do 8); box decoding on a SHAVE (now 0.7 s in Python on the Pi); camera.
+
+## Camera input (2026-12-18)
+- The camera ribbon goes to the bonnet. **While our code runs on the Myriad the Pi gets no picture**
+  (`raspistill`: "No data received from sensor", and it then waits forever). So the Myriad sits in the
+  data path: it receives the CSI-2 stream and has to send it on to the Pi itself (MIPI_TX blocks). The
+  Pi still detects the sensor (`vcgencmd get_camera`), so it probably sets the sensor up over I2C.
+  Google's firmware also contains an IMX219 driver (`bonnet/drivers/imx219/imx219.cc`).
+- Addresses (from Google's debug prints): MIPI block 0x30C00000 (D-PHY error status +0x220..0x228,
+  receiver 0 error counters +0x340..0x360, one block every 0x100 from +0x300 to +0x700, reset value
+  0x00320000); SIPP input buffers 0x30C20000 (0x1C apart), output buffers 0x30C30000, SIPP control
+  0x30C40000.
+- Clock domains (table 0x805dbd68; enable / disable / state; resets with 1 = released):
+  CSS 0x10F00008 / 0x10F00028 / 0x10F00000, resets 0x10F00010; MSS 0x30F10044 / 48 / 3C, resets
+  0x30F10040; UPA 0x20FC0054 / 58 / 48, resets 0x20FC0050; SIPP 0x30C10044 / 48 / 3C, resets 0x30C10040;
+  AUX 0x10F000F0, resets 0x10F000F4. The MIPI blocks are in the SIPP domain.
+- Power islands (control 0x20EF0020/24/28, state 0x20EF002C): 0 CSS_DIGITAL, 1 RETENTION, 2 USB,
+  3..14 SHAVE 0..11, 15 PMB, 16 MSS_CPU, 17 MSS_AMC, 18 MSS_SIPP, 19 DSS. All on after boot.
+- Clock bit names: SIPP domain bits 0..27 = SIGMA, (LSC), (RAW), DEBAYER, DOGLTM, LUMA_DNS, SHARPENING,
+  CHROMA_GEN, MEDIAN, CHROMA_DNS, COLOR_COMB, (LUT), EDGE_OP, CONV, HARRIS, UPFIRDN0..2, MIPI_TX0, TX1,
+  MIPI_RX0..3 (20..23), MIPICTRL (24), RESERVED, SIPP_APB, SPMP_APB. MSS bit 18 = MSS SIPP.
+- Switching on (`kit/t_cam3.py`, Google's sequence): CPR 0x10F00008 |= 0x6001000E, 0x10F0000C |= 0x40;
+  MSS clocks and resets on (0x30F10044, 0x30F10040); SIPP clocks and resets on (0x30C10044, 0x30C10040).
+  Before that the whole 0x30C00000 area reads 0 and ignores writes.
+- **The receiver works** (`kit/t_cam5.py 912`): with the steps below, controller 0 sees the camera's
+  packets while `raspistill` runs: last header +0x338 = 0x2B080233 (RAW10, 2050 bytes per line =
+  1640 pixels, the IMX219's binned 1640x1232 mode), lane status +0x210 toggles. Error counters
+  (+0x340..0x360) stay at 1..3 at 912 Mbit/s; at 373 they run into the thousands.
+- Google's design (passthrough driver `bonnet/drivers/passthrough/passthrough.cc`, 0x8006a760 and
+  0x8006a83c): MIPI RX controller 0, 2 lanes, RAW10, 373 or 912 Mbit/s (a flag picks it) -> CIF0
+  (0x30FA0000) writes frames to memory -> LCD controller (0x30FC0000) -> MIPI TX controller 3 -> Pi.
+  An I2C sniffer (`bonnet/drivers/i2c/i2c_slave_sniffer`) follows the Pi's commands to the sensor;
+  the Pi sets the sensor up itself.
+- `host/lemu.py`: SPARC V8 emulator (integer unit, little-endian, register windows) that runs single
+  functions of Google's image and logs all hardware accesses. `host/mipiinit.py rx 912` prints what
+  `DrvMipiInit` (0x80404500) writes. The transmitter's set-up uses floating point (0x80404104), which
+  lemu.py can't do yet.
+- MIPI configuration clocks are needed, else the D-PHY stays dead (status +0x250 = 0): aux clock config
+  registers 0x10F00070 + 4 * bit = source << 28 | numerator << 16 | denominator, enable bits in
+  0x10F000F0. Google (0x803b9d50): MEDIA (bit 19) source 6 at 1/1, MIPI_ECFG + MIPI_CFG (bits 22, 23)
+  source 6 at 1/12, via `DrvCprAuxClocksEnable` 0x80401788.
+- Receiver set-up for controller 0 (from `DrvMipiInit`): D-PHY test interface (+0x230 clear, +0x234
+  clock, +0x238 enable, +0x240 data, +0x250 data out): clear pulse; PHY control +0x200 = 0x1, 0x10001,
+  0x01010101; test register 0x44 (frequency range) = 0x14 for 912 Mbit/s (0x4A for 373); then
+  controller +0x300 = 0x0F3F0015, +0x334 = 8, +0x3A0 = 0x800.
+- **Frames land in DDR** (`kit/t_cam6.py`, 2026-12-18): receiver 0 -> CIF0 -> 0x81000000, 1640 x 1234
+  16-bit pixels (10 used; 2 lines of sensor embedded data first). `host/raw2png.py` develops it
+  (BGGR, black level 64, grey-world white balance): a clean picture of the living room. Steps, all
+  from Google's code run in lemu.py:
+  - aux clocks also for CIF0 (bit 7) and LCD (bit 9), source 6 at 1/1;
+  - routing (0x80404dec(0, 0)): 0x30C10000 |= 1, 0x30C10004 |= 1, 0x30C1000C = 0 (receiver 0 -> CIF);
+  - CIF0 set-up (0x804009b0): windows +0x174..0x18C and +0x2C..0x38 (width-1, lines-1), +0x10 = 1,
+    +0x14 = 0x100, +0xD8 = 0x1A (RAW10 input), DMA +0xE4/+0xF0 address, +0x100/+0x104 size,
+    +0xE8/+0xEC line stride (bytes), +0xE0 = 0x600, +0x18/+0x1C size, +0x00 = 0x100001;
+  - start (0x8006b6bc, 0x8040093c): +0x0C = 0xFFFFF (clear status), +0xE0 |= 1 (DMA on, without it
+    the CIF counts lines but writes nothing), +0x00 = 0x100001. Status +0x04, line counter +0x20.
+  - The CIF writes the frame again and again into the same buffer (Google swaps buffers in the frame
+    interrupt, 0x8006acdc, with 0x80400968).
+- **Live YOLOX on camera frames** (`kit/t_live.py NET [FRAMES] [-save]`, 2026-12-18): plan with
+  `host/yolox.py MODEL OUT -cam`. The first layer (op 5 `OP_CAMERA` in `shave/src/yolo.c`, 156 jobs on
+  11 SHAVEs) reads the raw frame at 0x83000000, averages 4x4 raw pixels (4 B, 8 G, 4 R) per output pixel
+  and maps them through a colour table (3 x 1024 bytes at `meta["lut"]`: black level, white balance,
+  gamma) to the 416 x 312 BGR picture; the grey border below stays. Camera layer + YOLOX-Tiny: **275 ms**
+  on the chip (camera layer ~4 ms, mostly reading 4 MB). Host simulation of the camera layer equals a
+  numpy reference byte for byte.
+  - Per frame on the Pi: colour table from 8 raw line pairs every 4th frame (~115 ms over SPI, grey
+    world + 98th percentile of green), boxes ~450 ms (object values in one read, then the class scores
+    of all candidates in one batched request: `kit/yolo_post.py` prefetch). About 0.75 s per frame.
+  - Layer outputs use 0x80100000..0x81780000: the raw frame must not be at 0x81000000 any more.
+- CIF0 details (`kit/camera.py`, `kit/t_cam7.py`):
+  - After a frame the DMA stops; re-arm as Google does (+0xE0 = 0x600, +0xDC = 1, address, +0xE0 = 0x601).
+  - Re-armed in the middle of a sensor frame, it starts with whatever line comes next (seen as both colour
+    gains at 0.6: Bayer phase shifted by a line). So re-arm in the vertical blanking: +0x28 =
+    0xFFFF0000 | current sensor line, it stays at the last line (0x4D2) for ~8 ms; the monitor's `=` wait
+    does it on the chip.
+  - +0x20 counts frames (~29.5 per second), +0x108 counts down the bytes left, +0xE0 bit 1 = DMA busy,
+    status +0x04 bit 2 = DMA finished (not frame end).
+  - The monitor got a fourth script command, `&` (wait until any bit of a mask is set).
+- **The sensor stops after 10 to 20 s** (`kit/t_cam8.py`): raspistill gets no frames ("No data received
+  from sensor") and the Pi turns the sensor off, in the middle of a frame. Restarting (`camera.Sensor`,
+  `kit/t_cam9.py`, `t_cam10.py`, `t_cam11.py`):
+  - the receiver/CIF stay stuck: reset pulses on the MIPI blocks (0x30C10040 bits 18..24) and the media
+    subsystem (0x30F10040), then the whole clock set-up again (the MSS reset clears it), then receiver and
+    CIF;
+  - right after the old raspistill ends, a new one does not start the sensor (no packets at all); after a
+    pause of a few seconds it does. One restart costs ~5 s.
+  - A raspistill left running keeps the camera: every new one exits at once with code 70.
+  - Real fix: pass the frames on to the Pi (LCD controller + MIPI TX 3, as Google does), then the Pi's
+    camera stack is happy and the preview works again.
+- **Frames passed on to the Pi** (`kit/t_cam12.py`, `camera.start_output()`, 2026-12-18): DDR -> LCD
+  controller (0x30FC0000) -> MIPI TX controller 3 (D-PHY 2, 2 lanes, 912 Mbit/s) -> Pi, values from
+  `host/txinit.py` (Google's passthrough functions in lemu.py, which now has the FPU: Google's
+  `DrvMipiInit` computes the TX PLL in floating point, 0x804041a0). The Pi takes normal photos
+  (1640 x 1232) through the Myriad, with its own exposure and white balance.
+  - TX 3: +0x600 = 0x0F3F0017, +0x608 = 0x2B << 16 | 2 * width (RAW10 lines, bytes in memory),
+    +0x60C = lines, +0x610 = 0x12 << 16 | 2 * width, +0x614 = 1 (one line of embedded data); D-PHY 2
+    PLL via test registers 0x17/0x19/0x18 (12 MHz reference), lock = +0x260 bit 2. Routing:
+    0x30C10000 |= 0x808, 0x30C10008 = 8. Aux clock bit 12 (0x10F000A0 = source 2 at 1/1).
+  - The LCD sends one frame and stops (its DMA counts down to 0, +0x45C 0x603 -> 0x601, line counter
+    +0x10 stays at the last line): start it again for every frame, as Google does from the CIF frame
+    interrupt (0x8006a950): layer off, +8 = 8, layer (+0x460.. address, size, stride, +0x45C = 0x601),
+    start (+0x2000 = 0x40004, +0 = 0x8EC46, +0x2044 = 1). Google passes the picture height (1232) to the
+    LCD, from the start of the CIF buffer.
+  - Two buffers: in each blanking the CIF goes on in the other one and the LCD sends the one just
+    finished. `next_frame()` first waits for the frame counter to go up: re-arming twice in one
+    blanking swapped the buffers twice and sent unwritten memory.
+  - raspistill must stay in the mode the CIF is set up for (`-md 4`, captures `-w 1640 -h 1232`);
+    a full-size capture switches the sensor to 3280 x 2464 (Google follows that through its I2C
+    sniffer; we don't yet).
+  - **Never give raspistill `-o /dev/null`** as root: once it gets frames it finishes a capture and
+    renames its file onto `/dev/null`, which becomes a JPEG (scp, sftp and much else then fail). Fixed on
+    the kit with `rm /dev/null; mknod -m 666 /dev/null c 1 3`; raspistill without `-o` saves nothing.
+- With the output, `kit/t_live.py` runs without sensor restarts (80 frames in a row), and the Pi can take
+  photos at the same time (`t_live.py cam 25 -- -tl 4000 -w 1640 -h 1232 -o tl_%02d.jpg`). The Pi gets a
+  frame only when the host re-arms (once per detection loop and while waiting for buffer A), so its
+  stream is a few frames per second.
+- Next: re-arm in an interrupt handler on the LEON (CIF frame interrupt, as Google), so the Pi gets every
+  frame while the network runs; follow sensor mode changes.

@@ -137,12 +137,13 @@ class Chip:
         """@brief Run a command list on the chip (operation 4).
 
         @param cmds    ("w", addr, value) write, ("=", addr, value) wait until
-                       equal, ("r", addr) read, ("d", addr, value) 64-bit write
+                       equal, ("&", addr, mask) wait until any bit of mask is set,
+                       ("r", addr) read, ("d", addr, value) 64-bit write
         @param loops   loop limit of each wait
         @param timeout seconds for the whole list
         @return the values read
         """
-        kinds = {"w": 0, "=": 1, "r": 2, "d": 3}
+        kinds = {"w": 0, "=": 1, "r": 2, "d": 3, "&": 4}
         words = []
         for c in cmds:
             words += [kinds[c[0]], c[1], (c[2] if len(c) > 2 else 0) & 0xFFFFFFFF]

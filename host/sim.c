@@ -95,11 +95,13 @@ static u32 job_range(struct job *j, int part, u32 *addr)
 	if (part == 0) {
 		*addr = j->in;
 		return j->op == OP_FOCUS ? j->tile_w * 3 * j->tile_h :
+		       j->op == OP_CAMERA ? j->tile_w * 2 * j->tile_h :
 					   j->tile_w * j->tile_h * j->in_planes * 16;
 	}
 	if (part == 1) {
-		*addr = j->op == OP_CONV ? j->weights : j->in2;
-		return j->op == OP_CONV ?
+		*addr = j->op == OP_CONV || j->op == OP_CAMERA ? j->weights : j->in2;
+		return j->op == OP_CAMERA ? 3 * 1024 :
+		       j->op == OP_CONV ?
 			       j->out_groups * (1 + j->ksize * j->ksize * j->in_planes * 8) * 16 :
 		       j->op == OP_ADD ? j->tile_w * j->tile_h * j->in_planes * 16 :
 		       j->op == OP_POOL ? j->tile_w * j->tile_h * 16 :
@@ -110,6 +112,7 @@ static u32 job_range(struct job *j, int part, u32 *addr)
 	       j->op == OP_UPSAMPLE ? j->out_w * j->out_h * j->in_planes * 16 :
 	       j->op == OP_POOL ? 3 * j->tile_w * j->tile_h * j->in_planes * 16 :
 	       j->op == OP_FOCUS ? j->out_w * j->out_h * 32 :
+	       j->op == OP_CAMERA ? j->out_w * j->out_h * 3 :
 				   j->tile_w * j->tile_h * j->in_planes * 16;
 }
 

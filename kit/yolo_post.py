@@ -29,19 +29,21 @@ def sigmoid(x):
 def boxes(heads, threshold=0.3, iou=0.45):
     """@brief Decode boxes and remove overlaps.
 
-    @param heads list of (stride, w, h, obj(i), box(i), cls(i)), see heads():
-                 obj(i) the object logit of cell i, box(i) its 4+ box values
-                 (x y w h ...), cls(i) its 80 class logits
+    @param heads list of (stride, w, h, obj(i), box(i), cls(i)[, prefetch(cells)]), see
+                 heads(): obj(i) the object logit of cell i, box(i) its 4+ box values
+                 (x y w h ...), cls(i) its 80 class logits; prefetch, if there, is
+                 called first with all cells whose object score passes
     @param threshold lowest object and class score
     @param iou       overlap above which the weaker box is dropped
     @return [(score, class, x0, y0, x1, y1)] in pixels of the 416x416 input
     """
     found = []
-    for stride, w, h, obj, box, cls in heads:
-        for i in range(w * h):
+    for stride, w, h, obj, box, cls, *prefetch in heads:
+        cells = [i for i in range(w * h) if sigmoid(obj(i)) >= threshold]
+        if prefetch:
+            prefetch[0](cells)
+        for i in cells:
             o = sigmoid(obj(i))
-            if o < threshold:
-                continue
             v = cls(i)
             k = max(range(80), key=v.__getitem__)
             score = o * sigmoid(v[k])
@@ -91,20 +93,35 @@ def heads(meta, get, many=None):
         values = struct.unpack("<%de" % (8 * n), get(boxconv["addr"], 16 * n))
 
         def box(i, d=values):
+            """box values (x y w h ...) of cell i"""
             return d[8 * i : 8 * i + 5]
 
         def obj(i, d=values):
+            """object logit of cell i"""
             return d[8 * i + 4]
 
         if many:
+            cache = {}
 
-            def cls(i, t=classes, n=n):
-                rows = many([t["addr"] + (p * n + i) * 16 for p in range(10)])
-                return sum((struct.unpack("<8e", r) for r in rows), ())
+            def prefetch(cells, t=classes, n=n, cache=cache):
+                """read the class logits of all these cells in one request"""
+                if cells:
+                    rows = many([t["addr"] + (p * n + i) * 16 for i in cells for p in range(10)])
+                    for k, i in enumerate(cells):
+                        cache[i] = sum(
+                            (struct.unpack("<8e", r) for r in rows[10 * k : 10 * k + 10]), ()
+                        )
+
+            def cls(i, cache=cache, fetch=prefetch):
+                """the 80 class logits of cell i (prefetched or read now)"""
+                if i not in cache:
+                    fetch([i])
+                return cache[i]
 
         else:
 
             def cls(i, t=classes, n=n):
+                """the 80 class logits of cell i, 10 reads"""
                 return sum(
                     (
                         struct.unpack("<8e", get(t["addr"] + (p * n + i) * 16, 16))
@@ -114,4 +131,6 @@ def heads(meta, get, many=None):
                 )
 
         out.append((416 // boxconv["w"], boxconv["w"], boxconv["h"], obj, box, cls))
+        if many:
+            out[-1] += (prefetch,)
     return out

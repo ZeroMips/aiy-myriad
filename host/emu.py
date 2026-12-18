@@ -5,7 +5,8 @@ checks the result code the program reports.
 
 shave1.c reports by waiting code << 25 delay loops before a chip reset.
 The emulator runs delay loops in one step and measures the longest one.
-Only the instructions that program uses are implemented.
+Only the instructions that program uses are implemented (condition codes:
+zero, negative, carry).
 """
 
 ## Delay loop turns per result code unit.
@@ -31,6 +32,7 @@ def run(words, mode, shave_fn):
     mem = {0x20EF0020: 0x7FF8, 0x20EF0024: 0xF8007, 0x20EF0028: 0xF8007, 0x20EF002C: 0xFF6F8007}
     pc, npc = BASE, BASE + 4
     zero = 0
+    carry = negative = False
     longest = 0
     steps = 0
 
@@ -69,7 +71,17 @@ def run(words, mode, shave_fn):
                 disp = w & 0x3FFFFF
                 disp = disp - 0x400000 if disp & 0x200000 else disp
                 target = pc + 4 * disp
-                take = {8: 1, 9: not zero, 1: zero}[cond]  # ba, bne, be
+                take = {
+                    8: 1,
+                    9: not zero,
+                    1: zero,
+                    5: carry,
+                    13: not carry,
+                    6: negative,
+                    14: not negative,
+                }[
+                    cond
+                ]  # ba, bne, be, bcs, bcc, bneg, bpos
                 if target == pc:
                     return "loop", longest
                 if take:
@@ -106,6 +118,8 @@ def run(words, mode, shave_fn):
                     ] & 0xFFFFFFFF
                 if op3 & 16 and op3 < 0x20:  # sets condition codes
                     zero = val == 0
+                    negative = bool(val >> 31)
+                    carry = (a + b > 0xFFFFFFFF) if kind == 0 else (b > a) if kind == 4 else False
                     next_word = words[(npc - BASE) // 4]
                     if kind == 4 and b == 1 and next_word == 0x12BFFFFF:
                         # delay loop (subcc x, 1, x; bne -1): run it in one go

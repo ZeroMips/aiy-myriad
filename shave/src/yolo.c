@@ -83,6 +83,7 @@ typedef short short8 __attribute__((ext_vector_type(8)));
 
 typedef unsigned int u32;
 typedef unsigned char u8;
+typedef unsigned short u16;
 
 /** Job operations. */
 enum {
@@ -91,6 +92,7 @@ enum {
 	OP_UPSAMPLE = 2,
 	OP_POOL = 3,
 	OP_FOCUS = 4,
+	OP_CAMERA = 5,
 };
 
 /**
@@ -404,6 +406,46 @@ static void focus(struct job *j)
 }
 
 /**
+ * @brief Camera frame to picture bytes: Bayer (BGGR, 10 bits in 16) to BGR,
+ *        scaled down.
+ *
+ * Output pixel (X, Y) of the whole picture averages the 4x4 raw pixels from
+ * raw column 2 * (X * act / in2) and raw row 2 * (Y * act / in2), i.e. 2x2
+ * Bayer cells: 4 blue, 8 green, 4 red values. A table per colour (1024
+ * bytes each, B G R, at weights) gives the byte: black level, white balance
+ * and gamma are in the table.
+ *
+ * Fields: in = raw tile [tile_h][tile_w] u16, whose first pixel is raw
+ * column pad and raw row in_planes; out = [out_h][out_w][3] bytes; ksize,
+ * stride = position (X, Y) of the tile's first output pixel; act / in2 =
+ * Bayer cells per output pixel.
+ */
+static void camera(struct job *j)
+{
+	const u16 *in = PTR(j->in);
+	const u8 *lut = PTR(j->weights);
+	u8 *out = PTR(j->out);
+	u32 w = j->tile_w;
+
+	for (u32 y = 0; y < j->out_h; y++) {
+		u32 ry = 2 * ((j->stride + y) * j->act / j->in2) - j->in_planes;
+		const u16 *r0 = in + ry * w, *r1 = r0 + w, *r2 = r1 + w, *r3 = r2 + w;
+
+		for (u32 x = 0; x < j->out_w; x++, out += 3) {
+			u32 c = 2 * ((j->ksize + x) * j->act / j->in2) - j->pad;
+			u32 b = r0[c] + r0[c + 2] + r2[c] + r2[c + 2];
+			u32 g = r0[c + 1] + r0[c + 3] + r1[c] + r1[c + 2] +
+				r2[c + 1] + r2[c + 3] + r3[c] + r3[c + 2];
+			u32 r = r1[c + 1] + r1[c + 3] + r3[c + 1] + r3[c + 3];
+
+			out[0] = lut[(b >> 2) & 1023];
+			out[1] = lut[1024 + ((g >> 3) & 1023)];
+			out[2] = lut[2048 + ((r >> 2) & 1023)];
+		}
+	}
+}
+
+/**
  * @brief SHAVE entry point: run one job and set its done mark.
  *
  * The LEON waits for the done mark, because right after a start the
@@ -429,6 +471,9 @@ int work(struct job *j)
 		break;
 	case OP_FOCUS:
 		focus(j);
+		break;
+	case OP_CAMERA:
+		camera(j);
 		break;
 	}
 	*(volatile u32 *)&j->done = 1;

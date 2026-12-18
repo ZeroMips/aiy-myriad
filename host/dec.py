@@ -107,7 +107,9 @@ def report(edges):
             continue
         print("  %-9s" % "" + " ".join("%-24s" % NAMES[tag][0] for tag in group))
         for name in NAMES[group[0]][1]:
-            print("  %-9s" % name + " ".join("%-24s" % ("%08x" % table[tag][name]) for tag in group))
+            print(
+                "  %-9s" % name + " ".join("%-24s" % ("%08x" % table[tag][name]) for tag in group)
+            )
     return found
 
 

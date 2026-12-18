@@ -2,14 +2,20 @@
 """@package yolox
 @brief Plans YOLOX for the SHAVEs: tiles, DMA orders, jobs and the LEON program.
 
-Usage: yolox.py MODEL.onnx OUT [-v]
+Usage: yolox.py MODEL.onnx OUT [-v] [-cam]
+
+-cam adds a first layer that makes the picture from a raw camera frame
+(IMX219, 1640 x 1232 Bayer, 16 bits per pixel, 2 lines of embedded data
+first) at RAW: scaled to 416 x 312, the rest of the picture stays as it is
+(grey). Its colour table (black level, white balance, gamma; 3 x 1024
+bytes) is at meta["lut"] and can be rewritten for every frame.
 
 Writes OUT.blob (weights, DMA orders, jobs, program; loaded to DDR at BLOB)
 and OUT.meta (pickle, protocol 3: addresses, layer list, tensor places).
 
 Memory plan:
 - DDR: picture (416x416x3 bytes, BGR) at IMG, layer outputs from TENSORS,
-  the blob at BLOB.
+  camera frame at RAW (with -cam), the blob at BLOB.
 - CMX slice 13: the order table at TABLE, and two halves (HALVES, HALF_SIZE)
   that take turns holding the DMA orders and jobs of one layer.
 - Each SHAVE's slice: data area DATA..DATA+DATA_SIZE, split in two for
@@ -39,6 +45,11 @@ import onnx
 from onnx import numpy_helper, shape_inference
 
 IMG, TENSORS, BLOB = 0x80000000, 0x80100000, 0x84000000
+## Camera frame (-cam): address, size in pixels, lines of embedded data before the picture.
+RAW, RAW_W, RAW_H, RAW_SKIP = 0x83000000, 1640, 1232, 2
+## Camera picture: Bayer cells per output pixel (CELLS_NUM / CELLS_DEN) and output lines.
+CELLS_NUM, CELLS_DEN = RAW_W // 2, 416
+CAM_H = RAW_H * CELLS_DEN // RAW_W
 TABLE, HALVES, HALF_SIZE = 0x701A0000, (0x701A2000, 0x701B1000), 0xF000
 ## SHAVEs used, and how many.
 SHAVES = [int(x) for x in os.environ.get("SHAVES", "1,2,3,4,5,6,7,8,9,10,11").split(",")]
@@ -225,6 +236,7 @@ def place(name):
 for l in layers:
     for t in l["ins"] + [l["out"]] + l.get("extra", []):
         place(t)
+assert next_free <= IMG + (RAW - IMG if "-cam" in sys.argv else BLOB - IMG)
 
 blob = bytearray()
 
@@ -511,6 +523,67 @@ def focus_jobs(l, nh):
     return jobs
 
 
+def camera_jobs(l, nh, nw):
+    """@brief Jobs of the camera layer (op 5 in yolo.c), in nh row bands x nw columns."""
+    lut = l["lut"]
+    jobs = []
+
+    def cell(v):
+        """first raw column (or row) of output pixel v"""
+        return 2 * (v * CELLS_NUM // CELLS_DEN)
+
+    for y0, y1 in cut(CAM_H, nh):
+        for x0, x1 in cut(416, nw):
+            ry0, ry1 = cell(y0), cell(y1 - 1) + 4
+            rx0, rx1 = cell(x0) // 8 * 8, align(cell(x1 - 1) + 4, 8)
+            tw, th = rx1 - rx0, ry1 - ry0
+
+            def fetch(d, a=(rx0, ry0, tw, th)):
+                """the raw tile into the SHAVE's buffer d"""
+                return order(
+                    RAW + ((a[1] + RAW_SKIP) * RAW_W + a[0]) * 2,
+                    d,
+                    a[2] * 2,
+                    a[3],
+                    RAW_W * 2,
+                    a[2] * 2,
+                )
+
+            def store(d, a=(x0, y0, x1 - x0, y1 - y0)):
+                """the BGR tile from d into the picture"""
+                return order(
+                    d, IMG + (a[1] * 416 + a[0]) * 3, a[2] * 3, a[3], a[2] * 3, 416 * 3, ch=2
+                )
+
+            jobs.append(
+                dict(
+                    tile=(y0, x0),
+                    g=0,
+                    ins=[
+                        (("r", y0, x0), fetch, tw * th * 2, tw * th * 2),
+                        (("lut",), lambda d: order(lut, d, 3072, 1, 3072, 3072), 3072, 3072),
+                    ],
+                    out=store,
+                    osize=(x1 - x0) * (y1 - y0) * 3,
+                    cyc=(x1 - x0) * (y1 - y0) * 60,
+                    w=dict(
+                        op=5,
+                        tile_w=tw,
+                        tile_h=th,
+                        out_w=x1 - x0,
+                        out_h=y1 - y0,
+                        ksize=x0,
+                        stride=y0,
+                        pad=rx0,
+                        in_planes=ry0,
+                        act=CELLS_NUM,
+                        in2=CELLS_DEN,
+                    ),
+                )
+            )
+    return jobs
+
+
 def buffer_sizes(jobs):
     """@brief Room per input buffer and for the output, the largest over all jobs."""
     k = max(len(j["ins"]) for j in jobs)
@@ -582,7 +655,9 @@ def schedule(jobs, double):
 
 def best_plan(l):
     """@brief The fastest schedule of a layer whose orders and jobs fit a half, or None."""
-    if l["op"] == "focus":
+    if l["op"] == "camera":
+        candidates = [camera_jobs(l, nh, nw) for nh in (24, 39, 52, 78, 104, 156) for nw in (1, 2)]
+    elif l["op"] == "focus":
         candidates = [focus_jobs(l, n) for n in (24, 36, 48, 60)]
     elif l["op"] in ("add", "up", "pool"):
         src_t = tensors[l["ins"][0]]
@@ -661,6 +736,16 @@ for l in real:
         h = np.concatenate([bias.reshape(-1, 8), x], 1).astype(np.float16)
         h[np.abs(h) < 2**-14] = 0  # the SHAVE reads subnormals as zero
         l["wa"] = put(h.tobytes(), 64)
+
+
+def default_lut():
+    """@brief Colour table for the camera layer: black level 64, gamma 1/2.2, no white balance."""
+    v = np.clip((np.arange(1024) - 64) / (1023 - 64), 0, 1) ** (1 / 2.2) * 255
+    return np.tile(np.round(v).astype(np.uint8), 3).tobytes()
+
+
+if "-cam" in sys.argv:
+    real.insert(0, dict(op="camera", ins=[], out="camera", lut=put(default_lut(), 64)))
 
 # ---- plans; layers whose order list would not fit are split by output channels
 
@@ -765,7 +850,7 @@ for n, (l, plan) in enumerate(plans):
     if plan["dbl"]:
         prog += store_entries(k - 1) + [WAIT_OUT]
     total_time += plan["t"]
-    last_part = l.get("g", (0, 0))[1] == tensors[l["out"]]["c"] or "g" not in l
+    last_part = "g" not in l or l["g"][1] == tensors[l["out"]]["c"]
     info.append(
         dict(
             name=l["out"],
@@ -773,7 +858,7 @@ for n, (l, plan) in enumerate(plans):
             first=first,
             count=len(prog) - first,
             est=plan["t"],
-            outs=[l["out"]] + l.get("extra", []) if last_part else [],
+            outs=[l["out"]] + l.get("extra", []) if last_part and l["op"] != "camera" else [],
         )
     )
     if "-v" in sys.argv:
@@ -781,7 +866,7 @@ for n, (l, plan) in enumerate(plans):
             n,
             l["op"],
             l["out"],
-            shapes[l["out"]][1:],
+            shapes[l["out"]][1:] if l["out"] in shapes else [3, CAM_H, 416],
             "steps %d dbl %d calc %.2f io %.2f total %.2f ms"
             % (len(steps), plan["dbl"], plan["tc"] * 1e3, plan["tio"] * 1e3, plan["t"] * 1e3),
         )
@@ -805,6 +890,8 @@ meta = dict(
     table=struct.pack("<%dI" % (12 * len(table)), *[v for t in table for v in t]),
     tab=TABLE,
     img=IMG,
+    raw=RAW if "-cam" in sys.argv else None,
+    lut=real[0]["lut"] if "-cam" in sys.argv else None,
     info=info,
     T=tensors,
     sh={k: v for k, v in shapes.items() if k in tensors},

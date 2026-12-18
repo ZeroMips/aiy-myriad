@@ -332,6 +332,8 @@ u32 run_program(u32 prog, u32 count)
  * - 1: wait until the register equals value, at most @p limit loops.
  * - 2: read; the value is stored for the reply.
  * - 3: 64-bit write of (value, 1), see reg_write64().
+ * - 4: wait until the register has any bit of value set, at most @p limit
+ *      loops.
  *
  * After a failed wait, writes are skipped and reads give 0. The values
  * read are stored from #CMD_BUF on, over commands already done.
@@ -354,11 +356,11 @@ u32 run_commands(u32 count, u32 limit, u32 *nread)
 		if (kind == 0) {
 			if (!failed)
 				reg_write(addr, val);
-		} else if (kind == 1) {
+		} else if (kind == 1 || kind == 4) {
 			if (!failed) {
 				u32 left = limit;
 
-				while (reg_read(addr) != val) {
+				while (kind == 1 ? reg_read(addr) != val : !(reg_read(addr) & val)) {
 					if (!left--) {
 						failed = ((u32)cmd - CMD_BUF) + 1;
 						break;

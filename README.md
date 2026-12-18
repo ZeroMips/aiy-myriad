@@ -46,11 +46,26 @@ host/sim.sh build/yolox/t11 build/yolox/p1.raw build/yolox/p1.ref  # optional: s
 `t_yolo.py` prints per-layer times, compares every layer with the simulation (use `-` instead of `p1.ref` to skip that)
 and lists the detected objects. Then reboot the Pi.
 
+# Live camera
+The Pi starts the camera (raspistill), the Myriad receives it over MIPI, runs YOLOX on every frame it
+processes and passes the frames on to the Pi, whose camera keeps working:
+```
+python3 host/yolox.py build/yolox/yolox_tiny.onnx build/yolox/cam -cam   # plan with the camera layer
+./kit.sh "t_live.py cam 20 -save" build/probe_monitord.mvcmd build/yolo.prog \
+    build/yolox/cam.blob build/yolox/cam.meta
+```
+About 0.85 s per frame (275 ms of that on the chip). `kit/camera.py` has the camera path; the register values
+come from running Google's firmware functions in `host/lemu.py` (`host/mipiinit.py`, `host/txinit.py`; needs the
+firmware). Never give raspistill `-o /dev/null` as root (see the lab notes). Then reboot the Pi.
+
 ## Layout
 - `leon/`: C for the LEON (built with zig as SPARC v8): `monitor.c` is the SPI monitor used for everything now.
 - `shave/src/`: C for the SHAVEs (`yolo.c` = YOLOX kernels). `shave/movi.sh` runs Intel's compiler in the container.
 - `host/`: host tools: builders (`mkmon.py`, `mkprog.py`, `shv.py`, `withddr.py`), emulator, YOLOX planner (`yolox.py`), simulator (`sim.c`).
-- `kit/`: runs on the Pi: `myr.py` (boot, SPI, DMA), `shaves.py`, `cdma.py`, tests `t_*.py`.
+- `host/lemu.py`: SPARC V8 emulator (integer unit and FPU) that runs single functions of Google's firmware and
+  logs their register accesses; `host/raw2png.py` develops a raw camera frame.
+- `kit/`: runs on the Pi: `myr.py` (boot, SPI, DMA), `shaves.py`, `cdma.py`, `camera.py` (MIPI receiver, CIF,
+  LCD, MIPI transmitter), tests `t_*.py`, live detection `t_live.py`.
 
 The C sources are in Linux kernel style, the Python scripts in PEP 8 (formatted with `black -l 100`; the ones in
 `kit/` stay compatible with the kit's Python 3.7). Both carry Doxygen comments: `doxygen Doxyfile` writes
@@ -58,17 +73,19 @@ The C sources are in Linux kernel style, the Python scripts in PEP 8 (formatted 
 
 ## History
 Dec 2026: first own C function on SHAVE 0 (results smuggled out over a GPIO pin), then an SPI monitor,
-linker and 12 SHAVEs, SPI DMA, PLL setup (600 MHz), DDR, the internal DMA, and finally YOLOX-Tiny.
+linker and 12 SHAVEs, SPI DMA, PLL setup (600 MHz), DDR, the internal DMA, YOLOX-Tiny, then the camera.
 The early GPIO-recording tools (`run.sh`, `kit/dump.py`, `host/mkdump.py`, `host/dec.py`) are kept for reference.
 
 Details, measured register facts and every trap found on the way: [docs/lab-notes.md](docs/lab-notes.md).
 
 ## Status
-Works: boot over SPI, 600 MHz, DDR, all 12 SHAVEs, SPI and internal DMA, YOLOX-Tiny (272 ms, bit-exact).
+Works: boot over SPI, 600 MHz, DDR, all 12 SHAVEs, SPI and internal DMA, YOLOX-Tiny (272 ms, bit-exact),
+the camera (MIPI in, frames in DDR, passed on to the Pi) and live YOLOX on camera frames.
 Open:
 - SHAVE 0 misbehaves while DMA and computation overlap, so YOLOX uses SHAVEs 1-11.
 - The compiled inner loop does about 2.3 multiplications per cycle; the hardware can do 8.
-- Box decoding runs in Python on the Pi (0.7 s) and should move to a SHAVE.
-- The camera is not used yet: pictures come from files.
+- Box decoding runs in Python on the Pi (0.45 s) and should move to the chip.
+- The host re-arms the camera DMA, so the Pi gets only a few frames per second; an interrupt handler on the
+  LEON should do it. Sensor mode switches (full-size photos) are not followed yet.
 
 Related work: [npunlock](https://github.com/hsfzxjy/npunlock).

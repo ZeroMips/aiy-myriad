@@ -2,8 +2,11 @@
 """@package t_live
 @brief YOLOX on live camera frames, all on the Myriad.
 
-The Pi starts the sensor (raspistill); the Myriad passes the frames on to
-the Pi (kit/camera.py Sensor), so the Pi's exposure and white balance work. The CIF writes frames to DDR; the network's first layer (op 5
+The Pi starts the sensor (raspistill); the Myriad passes every frame on to
+the Pi (kit/camera.py Sensor, served by the monitor itself: cam_poll() in
+leon/monitor.c), so the Pi's exposure and white balance work. The CIF writes
+frames to DDR; when asked, the monitor puts the next frame into the buffer
+the network reads. The network's first layer (op 5
 in shave/src/yolo.c) makes the 416 x 312 picture from the raw frame, then
 YOLOX runs. Before each frame a few raw lines are read to set exposure
 and white balance in the camera layer's colour table (every 4th frame).
@@ -16,7 +19,6 @@ Usage: t_live.py NET [FRAMES] [-save] [-nopass] [-- RASPISTILL OPTIONS]
 """
 
 import pickle
-import struct
 import sys
 import time
 
@@ -26,7 +28,7 @@ import camera
 import cdma
 from myr import Chip
 from shaves import Shaves, unpack
-from yolo_post import COCO, boxes, heads
+from yolo_post import COCO, decoded
 
 args = sys.argv[1:]
 cam_opts = args[args.index("--") + 1 :] if "--" in args else []
@@ -50,9 +52,9 @@ for off in range(0, len(blob), 1 << 20):
     chip.send(meta["blob"] + off, blob[off : off + (1 << 20)])
 chip.send(meta["tab"], meta["table"])
 chip.send(meta["img"], bytes([114]) * (416 * 416 * 3))  # grey letterbox below the picture
-camera.start(chip, meta["raw"])
-## The network reads frames at meta["raw"]; the CIF alternates with a second buffer after it.
-BUFS = (meta["raw"], meta["raw"] + 0x400000)
+## The network reads frames at meta["raw"]; the CIF alternates between the two buffers after it.
+BUFS = (meta["raw"], meta["raw"] + 0x400000, meta["raw"] + 0x800000)
+assert BUFS[2] + camera.WIDTH * 2 * (camera.HEIGHT + camera.EMBEDDED) <= meta["blob"]
 sensor = camera.Sensor(chip, BUFS, cam_opts, output="-nopass" not in args)
 print("camera running", flush=True)
 
@@ -80,21 +82,16 @@ def colour_table():
     return b"".join(t.tobytes() for t in table), white, top
 
 
-def many(addrs):
-    """@brief 16-byte rows at many addresses, with few requests (the monitor takes 4096 commands)."""
-    values = []
-    for at in range(0, len(addrs), 1000):
-        values += chip.script([("r", a + 4 * k) for a in addrs[at : at + 1000] for k in range(4)])
-    return [struct.pack("<4I", *w) for w in zip(*[iter(values)] * 4)]
-
-
 log = open("live.txt", "w") if save else None
 last_stamp = None
+sensor.request()
+start = time.time()
 try:
     for n in range(frames):
         t0 = time.time()
-        while not sensor.frame_in(BUFS[0]):
+        while not sensor.wait():
             print("  (sensor had stopped: raspistill restarted, %d so far)" % sensor.restarts)
+            sensor.request()
         if n % 4 == 0:
             table, white, top = colour_table()
         stamp = chip.fetch(meta["raw"] + LINE * 600, 64)
@@ -107,17 +104,20 @@ try:
         if failed:
             print("frame %d: program stopped at entry %d" % (n, failed - 1))
             break
-        found = boxes(heads(meta, chip.fetch, many))
+        sensor.request()  # the next frame arrives while the boxes are decoded
+        rows = chip.peek(meta["dec"]["out"])
+        found = decoded(meta["dec"], chip.read(meta["dec"]["out"] + 4, 4 * rows))
         t3 = time.time()
         text = ", ".join("%s %.2f" % (COCO[b[1]], b[0]) for b in found) or "-"
         print(
-            "frame %2d%s: wait+table %3.0f ms, network %3.0f ms, boxes %3.0f ms | gains %.2f %.2f %.2f, "
+            "frame %2d%s: wait+table %3.0f ms, network %3.0f ms, %3d rows, boxes %3.0f ms | gains %.2f %.2f %.2f, "
             "white at %3.0f | %s"
             % (
                 n,
                 "" if fresh else " (old)",
                 (t1 - t0) * 1e3,
                 (t2 - t1) * 1e3,
+                rows,
                 (t3 - t2) * 1e3,
                 *white,
                 top,
@@ -126,10 +126,17 @@ try:
             flush=True,
         )
         if save:
+            # the picture stays until the next run of the network
             open("live_%d.raw" % n, "wb").write(chip.fetch(meta["img"], 416 * 416 * 3))
             for b in found:
                 log.write(
                     "%d %s %.3f %s\n" % (n, COCO[b[1]], b[0], " ".join("%.1f" % v for v in b[2:]))
                 )
+    took = time.time() - start
+    passed = sensor.frames()
+    print(
+        "%d frames in %.1f s (%.2f fps); %d frames passed on to the Pi (%.1f fps), %d restarts"
+        % (frames, took, frames / took, passed, passed / took, sensor.restarts)
+    )
 finally:
     sensor.stop()

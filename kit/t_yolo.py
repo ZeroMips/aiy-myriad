@@ -20,7 +20,7 @@ import time
 import cdma
 from myr import Chip
 from shaves import Shaves, unpack
-from yolo_post import COCO, boxes, heads
+from yolo_post import COCO, boxes, decoded, heads
 
 net, img = sys.argv[1:3]
 meta = pickle.load(open(net + ".meta", "rb"))
@@ -163,6 +163,13 @@ def many(addrs):
 
 t = time.time()
 found = boxes(heads(meta, chip.fetch, many))
-print("boxes in %.0f ms" % ((time.time() - t) * 1e3))
+print("boxes from the whole heads in %.0f ms" % ((time.time() - t) * 1e3))
+t = time.time()
+rows = chip.peek(meta["dec"]["out"])
+from_rows = decoded(meta["dec"], chip.read(meta["dec"]["out"] + 4, 4 * rows))
+print(
+    "boxes from the %d rows of the LEON in %.0f ms: %s"
+    % (rows, (time.time() - t) * 1e3, "the same" if from_rows == found else "DIFFERENT")
+)
 for b in found:
     print("%-14s %.3f  %s" % (COCO[b[1]], b[0], " ".join("%.0f" % v for v in b[2:])))

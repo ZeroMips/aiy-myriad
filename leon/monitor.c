@@ -125,10 +125,32 @@ static inline void reg_write64(u32 addr, u32 lo, u32 hi)
 #define CMD_BUF_MAX	4096u
 #define RESULT		0x701DF000u	/* result of operation 5 */
 
+/* Camera service, see cam_poll(); the host fills in the state (kit/camera.py) */
+#define CIF		0x30FA0000u
+#define CIF_FRAMES	(CIF + 0x20)	/* frame counter, goes up at a frame's last line */
+#define CIF_LINE	(CIF + 0x28)	/* 0xFFFF0000 | the sensor's current line */
+#define LCD		0x30FC0000u
+#define CAM		0x701DE000u
+#define CAM_ON		(CAM + 0x00)	/* 1: serve the camera */
+#define CAM_LINES	(CAM + 0x04)	/* lines per frame, embedded data included */
+#define CAM_SEEN	(CAM + 0x08)	/* CIF frame counter at the last re-arm */
+#define CAM_WRITING	(CAM + 0x0c)	/* buffer the CIF writes now */
+#define CAM_BUF(n)	(CAM + 0x10 + 4 * (n))	/* 0: frames for the host, 1, 2: the others */
+#define CAM_GRAB	(CAM + 0x1c)	/* host: 1 = want a frame; 2 = being written, 3 = done */
+#define CAM_FRAMES	(CAM + 0x20)	/* frames re-armed and passed on */
+#define CAM_SIZE	(CAM + 0x24)	/* bytes the LCD sends per frame */
+#define CAM_STRIDE	(CAM + 0x28)	/* bytes per line */
+#define CAM_OUTPUT	(CAM + 0x2c)	/* 1: pass the frames on to the Pi */
+
+#define GRAB_WANTED	1
+#define GRAB_WRITING	2
+#define GRAB_DONE	3
+
 #define MAGIC	0x4D594D31u	/* "1MYM" */
 #define ACK	0x4F4B4159u
 #define NAK	0x4E4F4E4Fu
 
+BOOT_TEXT void cam_poll(void);
 BOOT_TEXT u32 spi_recv(void);
 BOOT_TEXT void spi_send(u32 word);
 BOOT_TEXT void monitor_main(void);
@@ -141,14 +163,90 @@ __asm__(".section .text.start,\"ax\"\n"
 	" ba monitor_main\n"
 	" nop\n");
 
+/**
+ * @brief Serve the camera: re-arm the CIF after each frame and pass the
+ * frame on to the Pi.
+ *
+ * The CIF's DMA and the LCD controller stop after each frame; Google's
+ * firmware restarts them in the CIF's frame interrupt. We have no interrupt
+ * handler, so the monitor calls this from every loop it waits in; it costs
+ * one memory read while the service is off and two register reads while no
+ * frame has ended.
+ *
+ * Re-armed only in the vertical blanking (the line register then stays at
+ * the last line for about 8 ms): re-armed in the middle of a frame, the DMA
+ * would start with whatever line comes next. A missed blanking costs one
+ * frame; the DMA has stopped, so the buffer still holds a whole frame.
+ *
+ * The CIF alternates between buffers 1 and 2. When the host asks for a
+ * frame (#CAM_GRAB = 1), the next frame goes into buffer 0 instead, which
+ * nothing else writes: the network reads it from there while the camera
+ * goes on in buffers 1 and 2.
+ */
+void cam_poll(void)
+{
+	u32 frame, done, next, grab, size, stride;
+
+	if (!reg_read(CAM_ON))
+		return;
+	frame = reg_read(CIF_FRAMES);
+	if (frame == reg_read(CAM_SEEN) ||
+	    reg_read(CIF_LINE) != (0xffff0000u | reg_read(CAM_LINES)))
+		return;
+
+	done = reg_read(CAM_WRITING);
+	grab = reg_read(CAM_GRAB);
+	if (grab == GRAB_WRITING && done == reg_read(CAM_BUF(0)))
+		grab = GRAB_DONE;
+	if (grab == GRAB_WANTED) {
+		next = reg_read(CAM_BUF(0));
+		grab = GRAB_WRITING;
+	} else {
+		next = done == reg_read(CAM_BUF(1)) ? reg_read(CAM_BUF(2)) : reg_read(CAM_BUF(1));
+	}
+
+	/* CIF DMA into the next buffer (Google's 0x80400968) */
+	reg_write(CIF + 0xe0, 0x600);
+	reg_write(CIF + 0xdc, 1);
+	reg_write(CIF + 0xe4, next);
+	reg_write(CIF + 0xf0, next);
+	reg_write(CIF + 0x0c, 0xfffff);
+	reg_write(CIF + 0xe0, 0x601);
+
+	if (reg_read(CAM_OUTPUT)) {
+		/* LCD layer off, on with the finished frame, start (0x80403ef8, 0x80403ea4) */
+		size = reg_read(CAM_SIZE);
+		stride = reg_read(CAM_STRIDE);
+		reg_write(LCD + 0x45c, 0);
+		reg_write(LCD + 0x08, 8);
+		reg_write(LCD + 0x460, done);
+		reg_write(LCD + 0x464, done);
+		reg_write(LCD + 0x468, size);
+		reg_write(LCD + 0x46c, size);
+		reg_write(LCD + 0x474, stride);
+		reg_write(LCD + 0x478, stride);
+		reg_write(LCD + 0x45c, 0x601);
+		reg_write(LCD + 0x30, 0);
+		reg_write(LCD + 0x34, 0);
+		reg_write(LCD + 0x2000, 0x40004);
+		reg_write(LCD, 0x8ec46);
+		reg_write(LCD + 0x2044, 1);
+	}
+
+	reg_write(CAM_SEEN, frame);
+	reg_write(CAM_WRITING, next);
+	reg_write(CAM_GRAB, grab);
+	reg_write(CAM_FRAMES, reg_read(CAM_FRAMES) + 1);
+}
+
 /** @brief Receive one little-endian 32-bit word from the Pi. */
 BOOT_TEXT u32 spi_recv(void)
 {
 	u32 word = 0;
 
 	for (int shift = 0; shift < 32; shift += 8) {
-		while (!(reg_read(SPI_STATUS) & SR_RX_NOT_EMPTY)) {
-		}
+		while (!(reg_read(SPI_STATUS) & SR_RX_NOT_EMPTY))
+			cam_poll();
 		word |= (reg_read(SPI_DATA) & 0xff) << shift;
 	}
 	return word;
@@ -169,6 +267,7 @@ BOOT_TEXT void spi_send(u32 word)
 			reg_write(GPIO_LOW, 2);
 			if (status & SR_RX_NOT_EMPTY)
 				reg_read(SPI_DATA);
+			cam_poll();
 		}
 		reg_write(SPI_DATA, word & 0xff);
 		word >>= 8;
@@ -232,6 +331,7 @@ u32 spi_dma(u32 send, u32 addr, u32 len, u32 first)
 				reg_write(SPI_DMA_CTRL, 0);
 				return 0;
 			}
+			cam_poll();
 		}
 		addr += block;
 		len -= block;
@@ -254,6 +354,92 @@ u32 xor_words(u32 addr, u32 count)
 	return x;
 }
 
+BOOT_TEXT u32 decode_heads(u32 params);
+
+/**
+ * @brief Order key of a 16-bit float: keys compare as unsigned integers in
+ * the order of the values (-0 counts as +0). NaN is not expected.
+ */
+static inline u32 half_key(u32 h)
+{
+	if (h == 0x8000)
+		h = 0;
+	return h & 0x8000 ? 0x7fff - (h & 0x7fff) : h | 0x8000;
+}
+
+/** @brief 16-bit float number @p i at @p addr (little-endian halves of 32-bit words). */
+static inline u32 half_at(u32 addr, u32 i)
+{
+	u32 word = reg_read(addr + 4 * (i >> 1));
+
+	return i & 1 ? word >> 16 : word & 0xffff;
+}
+
+/**
+ * @brief Candidate boxes from the YOLOX detection heads (program entry 4).
+ *
+ * Only comparisons: for each cell whose object logit reaches the threshold,
+ * the class with the largest logit (the first one of equal logits), and if
+ * that reaches the threshold too, one row for the host. The host computes
+ * the scores and boxes from the rows (kit/yolo_post.py decoded()). A score
+ * sigmoid(obj) * sigmoid(class) can only reach t if both logits reach
+ * logit(t), so with a threshold a little below logit(t) the rows hold every
+ * box the host would find from the whole heads.
+ *
+ * Parameter block (words): threshold (half_key() of a 16-bit float), number
+ * of heads, output address, most rows; then per head: box tensor (channels
+ * x y w h obj, one plane of 8), class tensor (80 channels in 10 planes),
+ * cells. Tensors are [plane][cell][8] 16-bit floats.
+ *
+ * Output: number of rows, then rows of 4 words: head << 28 | class << 16 |
+ * cell, obj | class logit << 16, x | y << 16, w | h << 16.
+ *
+ * @param params address of the parameter block
+ * @return 0, or 1 if there were more rows than room (the rest is dropped)
+ */
+u32 decode_heads(u32 params)
+{
+	u32 threshold = reg_read(params), heads = reg_read(params + 4);
+	u32 out = reg_read(params + 8), most = reg_read(params + 12);
+	u32 rows = 0, full = 0;
+
+	for (u32 h = 0; h < heads; h++) {
+		u32 head = params + 16 + 12 * h;
+		u32 box = reg_read(head), cls = reg_read(head + 4), cells = reg_read(head + 8);
+
+		for (u32 i = 0; i < cells; i++) {
+			u32 cell = box + 16 * i, obj = half_at(cell, 4), best = 0, best_key = 0;
+
+			if (half_key(obj) < threshold)
+				continue;
+			for (u32 c = 0; c < 80; c++) {
+				u32 key = half_key(half_at(cls + ((c >> 3) * cells + i) * 16, c & 7));
+
+				if (key > best_key) {
+					best_key = key;
+					best = c;
+				}
+			}
+			if (best_key < threshold)
+				continue;
+			if (rows == most) {
+				full = 1;
+				continue;
+			}
+			u32 row = out + 4 + 16 * rows++;
+			u32 logit = half_at(cls + ((best >> 3) * cells + i) * 16, best & 7);
+
+			reg_write(row, h << 28 | best << 16 | i);
+			reg_write(row + 4, obj | logit << 16);
+			reg_write(row + 8, reg_read(cell));
+			reg_write(row + 12, reg_read(cell + 4));
+		}
+		cam_poll();
+	}
+	reg_write(out, rows);
+	return full;
+}
+
 BOOT_TEXT u32 run_program(u32 prog, u32 count);
 
 /**
@@ -268,6 +454,8 @@ BOOT_TEXT u32 run_program(u32 prog, u32 count);
  *      carry its done mark (word 15 = 1) and the SHAVE must be stopped.
  *      Right after a start the halt register still shows the previous
  *      stop, hence the done mark.
+ * - 4: candidate boxes from the detection heads, parameter block at a
+ *      (decode_heads()); fails if there was not room for all rows.
  *
  * @param prog  address of the first entry
  * @param count number of entries
@@ -286,9 +474,11 @@ u32 run_program(u32 prog, u32 count)
 			reg_write(CDMA_RESERVED, 0);
 			reg_write64(CDMA_START(a), b, 1);
 		} else if (kind == 1) {
-			while ((reg_read(CDMA_DONE) & a) != a)
+			while ((reg_read(CDMA_DONE) & a) != a) {
 				if (!timeout--)
 					return i + 1;
+				cam_poll();
+			}
 		} else if (kind == 2) {
 			u32 mask = a, regs = SHAVE_REGS, slice = CMX, job = c;
 
@@ -313,10 +503,15 @@ u32 run_program(u32 prog, u32 count)
 					continue;
 				while (reg_read(job + 60) != 1 ||
 				       (reg_read(regs + SHAVE_HALT_REASON) & SHAVE_STOPPED) !=
-					       SHAVE_STOPPED)
+					       SHAVE_STOPPED) {
 					if (!timeout--)
 						return i + 1;
+					cam_poll();
+				}
 			}
+		} else if (kind == 4) {
+			if (decode_heads(a))
+				return i + 1;
 		} else {
 			return i + 1;
 		}
@@ -365,6 +560,7 @@ u32 run_commands(u32 count, u32 limit, u32 *nread)
 						failed = ((u32)cmd - CMD_BUF) + 1;
 						break;
 					}
+					cam_poll();
 				}
 			}
 		} else if (kind == 3) {
@@ -390,14 +586,15 @@ BOOT_TEXT void monitor_main(void)
 	reg_write(DMA_CONFIG, 1);
 	reg_write(GPIO1_MODE, (reg_read(GPIO1_MODE) & ~0x7fu) | 7);
 	reg_write(GPIO_HIGH, 2);
+	reg_write(CAM_ON, 0);
 
 	for (;;) {
 		u32 word = 0, op, addr, n, x;
 
 		/* hunt for the magic word, byte by byte */
 		while (word != MAGIC) {
-			while (!(reg_read(SPI_STATUS) & SR_RX_NOT_EMPTY)) {
-			}
+			while (!(reg_read(SPI_STATUS) & SR_RX_NOT_EMPTY))
+				cam_poll();
 			word = (word >> 8) | (reg_read(SPI_DATA) << 24);
 		}
 		op = spi_recv();
@@ -489,6 +686,7 @@ BOOT_TEXT void monitor_main(void)
 		while (!(reg_read(SPI_STATUS) & SR_TX_EMPTY)) {
 			if (reg_read(SPI_STATUS) & SR_RX_NOT_EMPTY)
 				reg_read(SPI_DATA);
+			cam_poll();
 		}
 		while (reg_read(SPI_STATUS) & SR_BUSY) {
 		}

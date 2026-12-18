@@ -10,6 +10,11 @@ Myriad only receives. CIF0 then writes every frame into the same buffer.
 from myr import ChipError
 
 MIPI, CIF = 0x30C00000, 0x30FA0000
+## State of the monitor's camera service (leon/monitor.c cam_poll()).
+CAM = 0x701DE000
+CAM_ON, CAM_LINES, CAM_SEEN, CAM_WRITING = CAM, CAM + 4, CAM + 8, CAM + 0xC
+CAM_GRAB, CAM_FRAMES = CAM + 0x1C, CAM + 0x20
+GRAB_WANTED, GRAB_DONE = 1, 3
 ## Sensor mode the Pi's raspistill uses for its preview: 1640 x 1232, RAW10.
 WIDTH, HEIGHT, EMBEDDED = 1640, 1232, 2
 
@@ -312,16 +317,24 @@ class Sensor:
     the Pi gets no frames, reports "No data received from sensor" after 10 to
     20 s and the sensor stops; restart() then sets everything up again and
     starts a new raspistill (about 4 s).
+
+    With three buffers the monitor serves the camera itself (cam_poll() in
+    leon/monitor.c): it re-arms the CIF and passes on every frame, also while
+    the network runs, and writes a frame into the first buffer when asked
+    (request(), wait()). With two, the host re-arms after each frame (next()),
+    so the Pi gets only the frames the host waits for.
     """
 
     def __init__(self, chip, bufs, options=(), output=True):
         """@brief Start raspistill and wait for frames.
         @param chip    the Chip
-        @param bufs    the two frame buffers (addresses in DDR)
+        @param bufs    two frame buffers (addresses in DDR), or three for the
+                       monitor's camera service: frames for the host go into the first
         @param options more raspistill options (e.g. fixed exposure -ss 30000 -ag 4)
         @param output  pass the frames on to the Pi
         """
         self.chip, self.bufs, self.options, self.output = chip, list(bufs), list(options), output
+        self.on_chip = len(self.bufs) == 3
         self.proc = None
         self.writing = self.bufs[0]
         self.restarts = -1
@@ -341,16 +354,31 @@ class Sensor:
             if self.proc or attempt:
                 self.stop()
                 time.sleep(3)
-            start(self.chip, self.bufs[0])  # with reset pulses: the receiver may be stuck
+            self.chip.poke(CAM_ON, 0)
+            # the camera service writes frames for the host only into buffer 0 when asked
+            self.writing = self.bufs[1] if self.on_chip else self.bufs[0]
+            start(self.chip, self.writing)  # with reset pulses: the receiver may be stuck
             if self.output:
-                start_output(self.chip, self.bufs[1])
-            self.writing = self.bufs[0]
+                start_output(self.chip, self.bufs[-1])
+            if self.on_chip:
+                state = [HEIGHT + EMBEDDED, self.chip.peek(CIF + 0x20), self.writing] + self.bufs
+                state += [0, 0, WIDTH * 2 * HEIGHT, WIDTH * 2, int(self.output)]
+                # the monitor runs a script without serving the camera in between; on goes last
+                self.chip.script(
+                    [("w", CAM + 4 + 4 * i, v) for i, v in enumerate(state)] + [("w", CAM_ON, 1)]
+                )
             self.proc = subprocess.Popen(
                 ["raspistill", "-n", "-md", "4", "-t", "0"] + self.options,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            if self.next(restart=False):
+            if self.on_chip:
+                t = time.time()
+                while time.time() - t < 4 and self.chip.peek(CAM_FRAMES) < 2:
+                    time.sleep(0.05)
+                if self.chip.peek(CAM_FRAMES) >= 2:
+                    break
+            elif self.next(restart=False):
                 break
         else:
             self.stop()  # else raspistill keeps the camera and the next one exits at once
@@ -376,6 +404,39 @@ class Sensor:
         self.writing = other
         return done
 
+    def request(self):
+        """@brief Ask the monitor for a frame in buffer 0 (the one after the current)."""
+        self.chip.poke(CAM_GRAB, GRAB_WANTED)
+
+    def wait(self):
+        """@brief Wait until the requested frame is in buffer 0.
+
+        @return False if the sensor had stopped (restarted then; request again)
+        """
+        import time
+
+        t = time.time()
+        while time.time() - t < 2:
+            try:
+                self.chip.script([("=", CAM_GRAB, GRAB_DONE)])
+                return True
+            except ChipError:
+                pass
+        self.restart()
+        return False
+
+    def grab(self):
+        """@brief request() and wait(): a fresh frame in buffer 0.
+
+        @return False if the sensor had to be restarted on the way
+        """
+        self.request()
+        return self.wait()
+
+    def frames(self):
+        """@brief Frames the monitor has passed on so far (since the last restart)."""
+        return self.chip.peek(CAM_FRAMES)
+
     def frame_in(self, buf):
         """@brief Wait until a whole frame is in @p buf (one of the two); returns False
         if the sensor had to be restarted on the way."""
@@ -389,6 +450,8 @@ class Sensor:
 
     def stop(self):
         """@brief Stop raspistill (the sensor stops too)."""
+        if self.on_chip:
+            self.chip.poke(CAM_ON, 0)
         if self.proc:
             import subprocess
 

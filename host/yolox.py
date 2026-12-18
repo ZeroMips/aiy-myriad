@@ -873,14 +873,47 @@ for n, (l, plan) in enumerate(plans):
 
 # ---- write it all
 
-assert pickle.load(open("build/yolo.prog", "rb"))[0][0] & 0x1FFFF == 0x10, "SHAVE entry moved"
-prog_addr = put(struct.pack("<%dI" % (4 * len(prog)), *[v for p in prog for v in p]), 64)
-blob.extend(bytes(-len(blob) % 4))
 heads = [
     (l["ins"][0], l["out"], shapes[l["out"]][1])
     for l in real
     if l["op"] == "conv" and not l["act"] and l["g"][0] == 0
 ]
+
+
+def half_key(x):
+    """@brief Order key of the 16-bit float @p x, as half_key() in leon/monitor.c."""
+    h = int(np.float16(x).view(np.uint16))
+    h = 0 if h == 0x8000 else h
+    return 0x7FFF - (h & 0x7FFF) if h & 0x8000 else h | 0x8000
+
+
+# ---- last program entry: candidate boxes from the heads, on the LEON (decode_heads() in
+# leon/monitor.c), so the host reads only a few rows. Pairs of heads as kit/yolo_post.py heads().
+DEC_THRESHOLD, DEC_ROWS = 0.3, 1024
+dec_heads = []
+for a, b in zip(heads[0::2], heads[1::2]):
+    classes, boxes_t = (
+        (tensors[a[1]], tensors[b[1]]) if a[2] == 80 else (tensors[b[1]], tensors[a[1]])
+    )
+    dec_heads.append((boxes_t["addr"], classes["addr"], boxes_t["w"], boxes_t["h"]))
+# a little below logit(threshold) in 16-bit floats: the rows are a superset of the boxes
+limit = np.nextafter(np.float16(math.log(DEC_THRESHOLD / (1 - DEC_THRESHOLD))), np.float16(-10))
+dec_out = put(bytes(4 + 16 * DEC_ROWS), 64)
+dec_params = put(
+    struct.pack(
+        "<%dI" % (4 + 3 * len(dec_heads)),
+        half_key(limit),
+        len(dec_heads),
+        dec_out,
+        DEC_ROWS,
+        *[v for a, c, w, h in dec_heads for v in (a, c, w * h)],
+    )
+)
+prog.append((4, dec_params, 0, 0))
+
+assert pickle.load(open("build/yolo.prog", "rb"))[0][0] & 0x1FFFF == 0x10, "SHAVE entry moved"
+prog_addr = put(struct.pack("<%dI" % (4 * len(prog)), *[v for p in prog for v in p]), 64)
+blob.extend(bytes(-len(blob) % 4))
 open(sys.argv[2] + ".blob", "wb").write(blob)
 meta = dict(
     blob=BLOB,
@@ -896,6 +929,12 @@ meta = dict(
     T=tensors,
     sh={k: v for k, v in shapes.items() if k in tensors},
     heads=heads,
+    dec=dict(
+        out=dec_out,
+        rows=DEC_ROWS,
+        threshold=DEC_THRESHOLD,
+        heads=[(416 // w, w, h) for _, _, w, h in dec_heads],
+    ),
     end=next_free,
 )
 pickle.dump(meta, open(sys.argv[2] + ".meta", "wb"), protocol=3)

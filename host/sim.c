@@ -214,6 +214,65 @@ static long run_dma(u32 entry, u32 channel, u32 addr, u32 count, long *bytes)
 	return count;
 }
 
+/** @brief Order key of a 16-bit float, as half_key() in leon/monitor.c. */
+static u32 half_key(u32 h)
+{
+	if (h == 0x8000)
+		h = 0;
+	return h & 0x8000 ? 0x7fff - (h & 0x7fff) : h | 0x8000;
+}
+
+/**
+ * @brief Program entry kind 4: candidate boxes from the detection heads,
+ * as decode_heads() in leon/monitor.c (see there for the layouts).
+ *
+ * @return 0, or 1 if there were more rows than room
+ */
+static int decode_heads(u32 params)
+{
+	const u32 *p = (const u32 *)chip_ptr(params, 16);
+	u32 threshold = p[0], heads = p[1], most = p[3], rows = 0;
+	u32 *out = (u32 *)chip_ptr(p[2], 4 + 16 * most);
+	int full = 0;
+
+	for (u32 h = 0; h < heads; h++) {
+		const u32 *head = (const u32 *)chip_ptr(params + 16 + 12 * h, 12);
+		u32 cells = head[2];
+		const u16 *box = (const u16 *)chip_ptr(head[0], 16 * cells);
+		const u16 *cls = (const u16 *)chip_ptr(head[1], 160 * cells);
+
+		for (u32 i = 0; i < cells; i++) {
+			const u16 *cell = box + 8 * i;
+			u32 best = 0, best_key = 0;
+
+			if (half_key(cell[4]) < threshold)
+				continue;
+			for (u32 c = 0; c < 80; c++) {
+				u32 key = half_key(cls[((c >> 3) * cells + i) * 8 + (c & 7)]);
+
+				if (key > best_key) {
+					best_key = key;
+					best = c;
+				}
+			}
+			if (best_key < threshold)
+				continue;
+			if (rows == most) {
+				full = 1;
+				continue;
+			}
+			u32 *row = out + 1 + 4 * rows++;
+
+			row[0] = h << 28 | best << 16 | i;
+			row[1] = cell[4] | (u32)cls[((best >> 3) * cells + i) * 8 + (best & 7)] << 16;
+			row[2] = cell[0] | (u32)cell[1] << 16;
+			row[3] = cell[2] | (u32)cell[3] << 16;
+		}
+	}
+	out[0] = rows;
+	return full;
+}
+
 int main(int argc, char **argv)
 {
 	u32 table_addr = strtoul(argv[4], 0, 0);
@@ -270,6 +329,9 @@ int main(int argc, char **argv)
 					return 1;
 				}
 			}
+		} else if (e[0] == 4 && decode_heads(e[1])) {
+			printf("decode_heads: more rows than room\n");
+			return 1;
 		}
 		/* kind 1 (wait for DMA): copies are done at once here */
 	}

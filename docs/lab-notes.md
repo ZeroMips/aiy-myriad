@@ -182,5 +182,30 @@ Open: SHAVE 0; hand-written inner loop (now ~2.3 multiplications per cycle, the 
   photos at the same time (`t_live.py cam 25 -- -tl 4000 -w 1640 -h 1232 -o tl_%02d.jpg`). The Pi gets a
   frame only when the host re-arms (once per detection loop and while waiting for buffer A), so its
   stream is a few frames per second.
-- Next: re-arm in an interrupt handler on the LEON (CIF frame interrupt, as Google), so the Pi gets every
-  frame while the network runs; follow sensor mode changes.
+- **The monitor serves the camera** (`cam_poll()` in `leon/monitor.c`, 2026-12-18): instead of an
+  interrupt handler (we don't know the LEON's interrupt controller yet), the monitor checks the CIF frame
+  counter in every loop it waits in (SPI, DMA, SHAVE and command waits, idle). At a frame end, in the
+  blanking, it re-arms the CIF and restarts the LCD with the finished frame. Three buffers: the CIF
+  alternates between buffers 1 and 2; when the host asks (`CAM_GRAB` = 1) the next frame goes into
+  buffer 0, which the network reads and nothing else writes. State at 0x701DE000 (`kit/camera.py`
+  `Sensor` with three buffers: `request()`, `wait()`, `frames()`). Emulator test in `host/mkmon.py`.
+  - Result (`t_live.py cam 30`): the Pi gets every frame, also while the network runs; 0 restarts;
+    waiting for a fresh frame 17 ms (requested right after the network, it arrives while the Pi decodes
+    the boxes); loop 0.76 s = 1.32 fps (was 0.85 s).
+  - `kit/t_cam14.py`: frames passed on vs frame ends at the CIF, per activity (idle, network, fetch,
+    scripts): equal. The sensor's rate depends on the exposure: 15.9 fps in the evening room (the Pi's
+    exposure gets long), 30.2 fps with `-ss 10000 -ag 4` (90 of 91 passed on).
+- **Box decoding on the LEON** (2026-12-18): the last program entry (kind 4, `decode_heads()` in
+  `leon/monitor.c`) goes through the three heads with integer compares only (16-bit floats compared by
+  an order key): cells whose object logit and best class logit reach a threshold a little below
+  logit(0.3) give one 16-byte row (head, cell, class, the two logits, x y w h). The Pi reads only the
+  rows and does the exact scores, boxes and overlap removal (`kit/yolo_post.py` `decoded()`), so the
+  boxes are the same as from the whole heads. The planner appends the entry (`meta["dec"]`), the
+  simulator runs it too. On YOLOX's example photo (`assets/dog.jpg` of the YOLOX repo) the simulator's
+  rows match a model of `decode_heads()`, and their boxes the whole-heads decoding (48 rows, 5 boxes).
+  - On the chip (`t_yolo.py t11 dog.raw -`): 48 rows, the same as the simulator; boxes in 23 ms instead
+    of 431 ms, the same boxes; the network takes ~3 ms longer (280 ms).
+  - Live (`t_live.py cam 40`): 2.39 fps (was 1.32), 0 restarts, the Pi gets every frame. Left per frame:
+    network 284 ms, waiting for the next frame 60-90 ms at the evening's 16 fps, rows 25 ms, colour
+    table every 4th frame ~100 ms.
+- Next: follow sensor mode changes (full-size photos).

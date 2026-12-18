@@ -54,9 +54,11 @@ python3 host/yolox.py build/yolox/yolox_tiny.onnx build/yolox/cam -cam   # plan 
 ./kit.sh "t_live.py cam 20 -save" build/probe_monitord.mvcmd build/yolo.prog \
     build/yolox/cam.blob build/yolox/cam.meta
 ```
-About 0.85 s per frame (275 ms of that on the chip). `kit/camera.py` has the camera path; the register values
-come from running Google's firmware functions in `host/lemu.py` (`host/mipiinit.py`, `host/txinit.py`; needs the
-firmware). Never give raspistill `-o /dev/null` as root (see the lab notes). Then reboot the Pi.
+About 0.42 s per frame (2.4 fps; the network 284 ms). The monitor passes every frame on to the Pi, also
+while the network runs, and picks out the candidate boxes on the chip. `kit/camera.py` has the camera
+path; the register values come from running Google's firmware functions in `host/lemu.py`
+(`host/mipiinit.py`, `host/txinit.py`; needs the firmware). Never give raspistill `-o /dev/null` as root
+(see the lab notes). Then reboot the Pi.
 
 ## Layout
 - `leon/`: C for the LEON (built with zig as SPARC v8): `monitor.c` is the SPI monitor used for everything now.
@@ -80,12 +82,11 @@ Details, measured register facts and every trap found on the way: [docs/lab-note
 
 ## Status
 Works: boot over SPI, 600 MHz, DDR, all 12 SHAVEs, SPI and internal DMA, YOLOX-Tiny (272 ms, bit-exact),
-the camera (MIPI in, frames in DDR, passed on to the Pi) and live YOLOX on camera frames.
+the camera (MIPI in, frames in DDR, every frame passed on to the Pi) and live YOLOX on camera frames
+(2.4 fps, boxes picked out on the LEON).
 Open:
 - SHAVE 0 misbehaves while DMA and computation overlap, so YOLOX uses SHAVEs 1-11.
 - The compiled inner loop does about 2.3 multiplications per cycle; the hardware can do 8.
-- Box decoding runs in Python on the Pi (0.45 s) and should move to the chip.
-- The host re-arms the camera DMA, so the Pi gets only a few frames per second; an interrupt handler on the
-  LEON should do it. Sensor mode switches (full-size photos) are not followed yet.
+- Sensor mode switches (full-size photos on the Pi) are not followed yet.
 
 Related work: [npunlock](https://github.com/hsfzxjy/npunlock).

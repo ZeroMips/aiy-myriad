@@ -58,6 +58,39 @@ def boxes(heads, threshold=0.3, iou=0.45):
     return nms(found, iou)
 
 
+def decoded(dec, words, iou=0.45):
+    """@brief Boxes from the rows the LEON wrote (decode_heads() in leon/monitor.c).
+
+    The same steps as boxes(), on the few cells the LEON let through, so the
+    result is the same as boxes() on the whole heads.
+
+    @param dec   meta["dec"] of host/yolox.py
+    @param words the rows: 4 words per row (read from dec["out"] + 4; the
+                 number of rows is at dec["out"])
+    @param iou   overlap above which the weaker box is dropped
+    @return [(score, class, x0, y0, x1, y1)] in pixels of the 416x416 input
+    """
+    threshold = dec["threshold"]
+    found = []
+    for at in range(0, len(words), 4):
+        where, logits, xy, wh = words[at : at + 4]
+        stride, w, _ = dec["heads"][where >> 28]
+        k, i = (where >> 16) & 0xFFF, where & 0xFFFF
+        o, c = struct.unpack("<2e", struct.pack("<I", logits))
+        if sigmoid(o) < threshold:
+            continue
+        score = sigmoid(o) * sigmoid(c)
+        if score < threshold:
+            continue
+        b = struct.unpack("<4e", struct.pack("<2I", xy, wh))
+        x = (b[0] + i % w) * stride
+        y = (b[1] + i // w) * stride
+        bw = math.exp(min(b[2], 10)) * stride
+        bh = math.exp(min(b[3], 10)) * stride
+        found.append((score, k, x - bw / 2, y - bh / 2, x + bw / 2, y + bh / 2))
+    return nms(found, iou)
+
+
 def nms(found, iou=0.45):
     """@brief Non-maximum suppression: drop boxes that overlap a better box of the same class."""
     found = sorted(found, reverse=True)

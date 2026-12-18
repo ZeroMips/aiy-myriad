@@ -1,0 +1,17 @@
+# Doxygen settings for the C sources: doxygen Doxyfile -> build/doc/html/index.html
+PROJECT_NAME           = "aiy-myriad"
+PROJECT_BRIEF          = "Own code on the Myriad 2 (MA2450) of the AIY Vision Kit"
+OUTPUT_DIRECTORY       = build/doc
+INPUT                  = leon shave/src shave/host.c shave/chk.py shave/ng.py host kit
+FILE_PATTERNS          = *.c *.h *.py
+PYTHON_DOCSTRING       = NO
+OPTIMIZE_OUTPUT_FOR_C  = YES
+EXTRACT_ALL            = YES
+EXTRACT_STATIC         = YES
+JAVADOC_AUTOBRIEF      = YES
+SOURCE_BROWSER         = YES
+GENERATE_LATEX         = NO
+QUIET                  = YES
+WARN_IF_UNDOCUMENTED   = NO
+MACRO_EXPANSION        = YES
+PREDEFINED             = HOST "__attribute__(x)="

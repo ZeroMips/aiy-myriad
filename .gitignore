@@ -1,0 +1,7 @@
+private/
+ref/
+shave/mvc/
+shave/work/
+__pycache__/
+*.o
+build/

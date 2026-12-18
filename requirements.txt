@@ -1,0 +1,8 @@
+# Linux machine (host) side; the Pi only needs python3-spidev
+ziglang      # LEON (SPARC) builds and host.exe
+capstone     # emulator checks in host/mkmon.py, host/mkdump.py
+numpy
+pillow
+onnx         # host/yolox.py, host/cmpnet.py
+onnxruntime  # reference outputs
+# torch      # only for host/train.py (MNIST demo)

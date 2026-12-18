@@ -208,4 +208,34 @@ Open: SHAVE 0; hand-written inner loop (now ~2.3 multiplications per cycle, the 
   - Live (`t_live.py cam 40`): 2.39 fps (was 1.32), 0 restarts, the Pi gets every frame. Left per frame:
     network 284 ms, waiting for the next frame 60-90 ms at the evening's 16 fps, rows 25 ms, colour
     table every 4th frame ~100 ms.
-- Next: follow sensor mode changes (full-size photos).
+
+## Sensor mode switches and frame markers (2026-12-18)
+- With `-md 0` the Pi switches the IMX219 to 3280 x 2464 for each still (about 0.65 s); the receiver's
+  packet header register (MIPI+0x338) then shows 4100-byte lines (0x2B10042B instead of 0x2B080233).
+  The monitor follows that (`cam_switch()` in `leon/monitor.c`): mode blocks written by `kit/camera.py`
+  (line length, sizes, buffers, CIF writes, output writes) at 0x701DE100 + 0x600 * mode; the CIF is
+  re-armed only in the new mode's blanking, the output switched only at the first frame of the new mode
+  while the LCD is idle. Emulator test in `host/mkmon.py`. `kit/t_cam15.py` logs it during a timelapse.
+- **Frame start/end markers are sent.** The Linux driver of Intel's Keem Bay
+  (`drivers/gpu/drm/kmb/kmb_regs.h`) has the same transmitter design: +0x600 control (0x0F3F0017:
+  enable, bit 2 CSI mode, LCD as source, 2 lanes), +0x604 sync config (6: frame and line counters on),
+  +0x608.. the sections (data type << 16 | word count, lines). Test with patterns through the LCD
+  instead of camera frames (`kit/t_cam17.py`), the Pi taking a photo every 2 s in mode 4: full frames
+  come out exactly; frames of 600 lines give the new pattern only in the top 600 lines, old content
+  below. So in preview the Pi's stream restarts at each frame start.
+- A new frame size needs the **whole output set-up** (D-PHY 2, transmitter, PLL and its lock, routing,
+  LCD timing; `output_setup()` in `kit/camera.py`), as Google redoes it on a mode change. Rewriting only
+  the controller and LCD registers does nothing while the output runs (`kit/t_cam16.py`) or gives the Pi
+  black frames (`t_cam17.py -regs`).
+- LCD registers found (`kit/t_cam18.py`): 0x30FC0010 is the line being sent, 0x30FC0018 bits 12..15 the
+  state (5 sending, 6 done), its low bits count frames. In full-size mode the LCD sends all 2464 lines,
+  1232 again after the switch back; the full-size buffers are written completely.
+- **Full-size stills still come out mixed**, in two ways: the first holds the lower half of one
+  full-size frame and the upper half of the next (in still mode the Pi does not start its picture at
+  our frame start); later ones are 2x2 tiles of preview frames (the Pi's receiver already expects
+  4100-byte lines while we still send preview frames). We only learn about a switch from the sensor's
+  first new frame, the Pi decides earlier. Google's firmware listens to the Pi's I2C writes to the
+  sensor (`bonnet/drivers/i2c/i2c_slave_sniffer`) to know in time.
+- **Decision: stay with `-md 4`** (the default of `kit/camera.py`): full-size stills are the binned
+  1640 x 1232 image upscaled, which looks fine, and detection never needs the full mode. An I2C sniffer
+  is not planned; the mode switch code stays in.

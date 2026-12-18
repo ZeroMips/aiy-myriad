@@ -87,6 +87,8 @@ the camera (MIPI in, frames in DDR, every frame passed on to the Pi) and live YO
 Open:
 - SHAVE 0 misbehaves while DMA and computation overlap, so YOLOX uses SHAVEs 1-11.
 - The compiled inner loop does about 2.3 multiplications per cycle; the hardware can do 8.
-- Sensor mode switches (full-size photos on the Pi) are not followed yet.
+- Full-size sensor modes (`raspistill -md 0` and the like): the monitor follows the switch, but the stills
+  come out mixed, because the Pi switches before we can see it (Google uses an I2C sniffer for that).
+  Use `-md 4`, the default: full-size stills are then the 1640 x 1232 image upscaled. See the lab notes.
 
 Related work: [npunlock](https://github.com/hsfzxjy/npunlock).

@@ -170,3 +170,86 @@ print(
     "replies ok" if sent == dec_expected else ("WRONG", [hex(k) for k in sent]),
 )
 assert end == "reset" and sent == dec_expected and 0 < rows < 9
+
+# Sensor mode switches (cam_switch()): the receiver's header shows another line length.
+HEADER = 0x30C00338
+BIG1, BIG2 = 0x85000000, 0x86000000
+small = 0xFFFF0000 | 1234
+big = 0xFFFF0000 | 2466
+mode_blocks = {
+    0: [2050, 1234, 1640 * 2 * 1232, 3280, B1, B2, 1, 1, CIF + 0x178, 1639, LCD + 0x200C, 1639],
+    # output: a wait (address | 1) for a bit that is set, then a write
+    1: [4100, 2466, 3280 * 2 * 2464, 6560, BIG1, BIG2, 1, 2, CIF + 0x178, 3279]
+    + [0x30C00260 | 1, 4, LCD + 0x200C, 3279],
+}
+switch_state = [1, 1234, 5, B1, B0, B1, B2, 1, 0, 1640 * 2 * 1232, 3280, 1, 0, 2, 0, 0, 0, 0]
+
+
+def block_writes(m):
+    """@brief Commands that write mode block @p m."""
+    base = CAM + 0x100 + 0x600 * m
+    return [x for k, v in enumerate(mode_blocks[m]) for x in (0, base + 4 * k, v)]
+
+
+reads = [2, CAM + 0x0C, 0, 2, CIF + 0xE4, 0, 2, CAM + 0x1C, 0, 2, CAM + 0x30, 0, 2, CAM + 0x04, 0]
+switch_requests = [
+    commands(
+        50,
+        block_writes(0)
+        + block_writes(1)
+        + [0, HEADER, 0x2B080233, 0, CIF + 0x20, 5, 0, 0x30C00260, 4],  # PLL locked
+    ),
+    header(1, CAM, len(switch_state)) + switch_state + [xor(switch_state)],
+    # the Pi takes a full-size photo: 4100 bytes per line
+    commands(50, [0, HEADER, 0x2B10042B, 1, CAM + 0x38, 1, 2, CIF + 0x178, 0, 2, LCD + 0x200C, 0]),
+    # armed only at the new mode's blanking
+    commands(50, [2, CIF + 0xE4, 0, 0, CIF + 0x28, big, 1, CAM + 0x3C, 0]),
+    commands(50, reads),
+    # a full-size frame ends while the LCD is still sending: not passed on, nothing switched
+    commands(
+        50,
+        [0, LCD + 0x18, 0x5003, 0, CIF + 0x28, big, 0, CIF + 0x20, 6, 1, CAM + 0x20, 1]
+        + [2, CAM + 0x44, 0, 2, LCD + 0x200C, 0],
+    ),
+    # the next one ends with the LCD idle: no frame for the host (it asked: grab 1); only now
+    # the output switches, and the LCD sends the big frame
+    commands(
+        50,
+        [0, LCD + 0x18, 0x6004, 0, CIF + 0x20, 7, 1, CAM + 0x20, 2, 2, LCD + 0x468, 0]
+        + [2, LCD + 0x200C, 0, 2, LCD + 0x460, 0],
+    ),
+    commands(50, reads),
+    # back to the preview; at its first frame end the host's frame goes into B0
+    commands(50, [0, HEADER, 0x2B080233, 1, CAM + 0x38, 2, 2, CIF + 0x178, 0, 2, LCD + 0x200C, 0]),
+    commands(50, [0, CIF + 0x28, small, 1, CAM + 0x3C, 0, 2, CIF + 0xE4, 0]),
+    commands(50, [0, CIF + 0x20, 8, 1, CAM + 0x1C, 2, 2, LCD + 0x200C, 0]),
+    commands(50, reads),
+    header(3, 0, 0),
+]
+
+
+def read_reply(values):
+    """@brief Reply to an operation 4 request without a failed wait."""
+    return [ACK, 0] + values + [xor(values)]
+
+
+switch_expected = (
+    read_reply([])
+    + [ACK, xor(switch_state)]
+    + read_reply([3279, 0])  # the LCD not yet
+    + read_reply([0])
+    + read_reply([BIG1, BIG1, 1, 1, 2466])
+    + read_reply([1, 0])
+    + read_reply([3280 * 2 * 2464, 3279, BIG2])
+    + read_reply([BIG1, BIG1, 1, 1, 2466])
+    + read_reply([1639, 3279])
+    + read_reply([B1])
+    + read_reply([1639])
+    + read_reply([B0, B0, 2, 0, 1234])
+)
+end, _ = emu2.run(leon, memory, spi=[struct.pack("<%dI" % len(q), *q) for q in switch_requests])
+sent = list(struct.unpack("<%dI" % (len(emu2.run.sent) // 4), bytes(emu2.run.sent)))
+print(
+    "mode switches:", "replies ok" if sent == switch_expected else ("WRONG", [hex(k) for k in sent])
+)
+assert end == "reset" and sent == switch_expected

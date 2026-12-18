@@ -14,9 +14,14 @@ MIPI, CIF = 0x30C00000, 0x30FA0000
 CAM = 0x701DE000
 CAM_ON, CAM_LINES, CAM_SEEN, CAM_WRITING = CAM, CAM + 4, CAM + 8, CAM + 0xC
 CAM_GRAB, CAM_FRAMES = CAM + 0x1C, CAM + 0x20
+CAM_MODE, CAM_SWITCHES, CAM_SKIPPED = CAM + 0x30, CAM + 0x38, CAM + 0x44
 GRAB_WANTED, GRAB_DONE = 1, 3
+## Frame buffers for the full-size mode (16 MB each), above the network's blob.
+FULL_BUFS = (0x85000000, 0x86000000)
 ## Sensor mode the Pi's raspistill uses for its preview: 1640 x 1232, RAW10.
 WIDTH, HEIGHT, EMBEDDED = 1640, 1232, 2
+## Sensor modes the monitor follows: (width, height); the first is the one raspistill -md 4 uses.
+MODES = ((WIDTH, HEIGHT), (3280, 2464))
 
 
 def start(chip, buf, width=WIDTH, height=HEIGHT, hsfreq=0x14):
@@ -169,14 +174,76 @@ def lcd_frame(buf, width=WIDTH, height=HEIGHT):
     ]
 
 
-def start_output(chip, buf, width=WIDTH, height=HEIGHT):
-    """@brief Send the frames in @p buf on to the Pi: LCD controller -> MIPI TX
-    controller 3 (D-PHY 2), 2 lanes at 912 Mbit/s, as Google's passthrough driver.
+def tx_controller(width, height):
+    """@brief (address, value) writes that set up MIPI TX controller 3: 2 lanes, RAW10
+    lines (data type 0x2B, 2 * width bytes in memory, @p height lines), one line of
+    embedded data (type 0x12)."""
+    m = MIPI
+    return [
+        (m + 0x600, 0x0F3F0017),
+        (m + 0x17C, 0x4074),
+        (m + 0x604, 6),
+        (m + 0x608, 0x2B << 16 | 2 * width),
+        (m + 0x60C, height),
+        (m + 0x610, 0x12 << 16 | 2 * width),
+        (m + 0x614, 1),
+        (m + 0x618, 0),
+        (m + 0x61C, 0),
+        (m + 0x620, 0),
+        (m + 0x624, 0),
+    ]
 
-    Values from host/txinit.py (Google's functions in host/lemu.py). The LCD
-    reads @p height lines of 16-bit pixels from @p buf over and over; the
-    transmitter sends them as RAW10, plus one line of embedded data (type 0x12).
-    Call after start().
+
+def lcd_timing(width, height):
+    """@brief (address, value) writes of the LCD controller's timing (Google's 0x80403de8:
+    widths and porches minus one) and output format (0x80403ed0)."""
+    lcd = 0x30FC0000
+    return [
+        (lcd + 0x2004, 0x27),
+        (lcd + 0x2008, 0x3E8),
+        (lcd + 0x200C, width - 1),
+        (lcd + 0x2010, 0),
+        (lcd + 0x2014, 0x13),
+        (lcd + 0x2018, 0xA),
+        (lcd + 0x201C, height - 1),
+        (lcd + 0x2020, 0xA),
+        (lcd + 0x2024, 0),
+        (lcd + 0x2028, 0),
+        (lcd + 0x2030, 0x13),
+        (lcd + 0x202C, 0xA),
+        (lcd + 0x2034, height - 1),
+        (lcd + 0x2038, 9),
+        (lcd + 0x203C, 0xA),
+        (lcd + 0x2040, 0xA),
+        (lcd + 0x20, width - 1),
+        (lcd + 0x24, height - 1),
+        (lcd + 0x40C, width - 1),
+        (lcd + 0x410, height - 1),
+        (lcd + 0x404, 0),
+        (lcd + 0x408, 0),
+        (lcd + 0x400, 0x04009200),
+    ]
+
+
+def output_registers(chip):
+    """@brief The registers output_setup() changes bits of: {address: value now}."""
+    regs = (MIPI + 0x200, 0x10F000F0, 0x30C10000)
+    return dict(zip(regs, chip.script([("r", r) for r in regs])))
+
+
+def output_setup(regs, width=WIDTH, height=HEIGHT):
+    """@brief Commands that set up the way to the Pi: LCD controller -> MIPI TX
+    controller 3 (D-PHY 2), 2 lanes at 912 Mbit/s, as Google's passthrough driver,
+    for frames of @p width x @p height.
+
+    Values from host/txinit.py (Google's functions in host/lemu.py). The whole set-up
+    is needed for a new frame size: rewriting the controller and LCD registers alone
+    gives the Pi no usable frames (kit/t_cam17.py -regs).
+
+    @param regs   output_registers(): bits of these registers are kept
+    @param width  pixels per line
+    @param height lines per frame
+    @return ("w", address, value) and ("&", address, mask) commands, see Chip.script()
     """
     m = MIPI
     phy = 4  # D-PHY 2
@@ -188,7 +255,7 @@ def start_output(chip, buf, width=WIDTH, height=HEIGHT):
         ("w", m + 0x230, 0),
     ]
     cmds += dphy_test(phy, 0)
-    ctrl = chip.peek(m + 0x200)  # PHY control: the receiver's D-PHY 0 bits stay
+    ctrl = regs[m + 0x200]  # PHY control: the receiver's D-PHY 0 bits stay
     cmds += [
         ("w", m + 0x200, ctrl | 0x00000004),
         ("w", m + 0x200, ctrl | 0x00040004),
@@ -197,62 +264,52 @@ def start_output(chip, buf, width=WIDTH, height=HEIGHT):
     cmds += dphy_test(phy, 0x44, 0x14)
     # controller 3: 2 lanes, RAW10 lines (data type 0x2B, 2 * width bytes in memory, height
     # lines), one line of embedded data (type 0x12)
-    cmds += [
-        ("w", m + 0x600, 0x0F3F0017),
-        ("w", m + 0x17C, 0x4074),
-        ("w", m + 0x604, 6),
-        ("w", m + 0x608, 0x2B << 16 | 2 * width),
-        ("w", m + 0x60C, height),
-        ("w", m + 0x610, 0x12 << 16 | 2 * width),
-        ("w", m + 0x614, 1),
-        ("w", m + 0x618, 0),
-        ("w", m + 0x61C, 0),
-        ("w", m + 0x620, 0),
-        ("w", m + 0x624, 0),
-    ]
+    cmds += [("w", a, v) for a, v in tx_controller(width, height)]
     # D-PHY 2 PLL for 912 Mbit/s from a 12 MHz reference (Google's 0x804041a0), then wait for lock
     cmds += dphy_test(phy, 0x44, 0x14)
     cmds += dphy_test(phy, 0x17, 0x00)
     cmds += dphy_test(phy, 0x19, 0x30)
     cmds += dphy_test(phy, 0x18, 0x0B)
     cmds += dphy_test(phy, 0x18, 0x82)
-    chip.script(cmds)
-    chip.poke(0x10F000F0, chip.peek(0x10F000F0) | 1 << 12)
-    chip.script([("&", m + 0x260, 4)])
+    cmds += [("w", 0x10F000F0, regs[0x10F000F0] | 1 << 12), ("&", m + 0x260, 4)]
     # route: LCD -> TX 3 (Google's 0x80404dec(3, 3))
-    chip.poke(0x30C10000, chip.peek(0x30C10000) | 0x808)
-    chip.poke(0x30C10008, 8)
-    lcd = 0x30FC0000
-    chip.script(
-        [
-            # timing (0x80403de8): widths and porches minus one
-            ("w", lcd + 0x2004, 0x27),
-            ("w", lcd + 0x2008, 0x3E8),
-            ("w", lcd + 0x200C, width - 1),
-            ("w", lcd + 0x2010, 0),
-            ("w", lcd + 0x2014, 0x13),
-            ("w", lcd + 0x2018, 0xA),
-            ("w", lcd + 0x201C, height - 1),
-            ("w", lcd + 0x2020, 0xA),
-            ("w", lcd + 0x2024, 0),
-            ("w", lcd + 0x2028, 0),
-            ("w", lcd + 0x2030, 0x13),
-            ("w", lcd + 0x202C, 0xA),
-            ("w", lcd + 0x2034, height - 1),
-            ("w", lcd + 0x2038, 9),
-            ("w", lcd + 0x203C, 0xA),
-            ("w", lcd + 0x2040, 0xA),
-            ("w", lcd + 0x20, width - 1),
-            ("w", lcd + 0x24, height - 1),
-            # output format (0x80403ed0)
-            ("w", lcd + 0x40C, width - 1),
-            ("w", lcd + 0x410, height - 1),
-            ("w", lcd + 0x404, 0),
-            ("w", lcd + 0x408, 0),
-            ("w", lcd + 0x400, 0x04009200),
-        ]
-        + lcd_frame(buf, width, height)
-    )
+    cmds += [("w", 0x30C10000, regs[0x30C10000] | 0x808), ("w", 0x30C10008, 8)]
+    return cmds + [("w", a, v) for a, v in lcd_timing(width, height)]
+
+
+def start_output(chip, buf, width=WIDTH, height=HEIGHT):
+    """@brief Send the frames in @p buf on to the Pi (output_setup()), and start the LCD
+    with @p buf. Call after start()."""
+    chip.script(output_setup(output_registers(chip), width, height) + lcd_frame(buf, width, height))
+
+
+def mode_block(width, height, bufs, regs=None):
+    """@brief A mode block for the monitor's cam_switch() (leon/monitor.c): line length,
+    sizes, buffers and the register writes that switch the CIF (window, DMA size) and, given
+    @p regs (output_registers()), the whole output (output_setup(), applied at the first frame
+    of the mode) to @p width x @p height.
+    The values are those of start() and start_output()."""
+    lines = height + EMBEDDED
+    cif = [
+        (CIF + 0x178, width - 1),
+        (CIF + 0x188, lines - 1),
+        (CIF + 0x34, width - 1),
+        (CIF + 0x38, lines - 1),
+        (CIF + 0x100, width * 2 * lines),
+        (CIF + 0x104, width * 2 * lines),
+        (CIF + 0xEC, 2 * width),
+        (CIF + 0xE8, 2 * width),
+        (CIF + 0x18, width - 1),
+        (CIF + 0x1C, lines - 1),
+    ]
+    output_writes = []
+    if regs is not None:
+        # as Google on a mode change (0x8006aa4c): the whole way to the Pi set up again; a wait
+        # ("&": until any bit of the mask is set) is marked by bit 0 of the address
+        output_writes = [(a | (c == "&"), v) for c, a, v in output_setup(regs, width, height)]
+    words = [width * 10 // 8, lines, width * 2 * height, 2 * width, bufs[0], bufs[1]]
+    words += [len(cif), len(output_writes)]
+    return words + [v for w in cif + output_writes for v in w]
 
 
 def lines_seen(chip):
@@ -321,7 +378,9 @@ class Sensor:
     With three buffers the monitor serves the camera itself (cam_poll() in
     leon/monitor.c): it re-arms the CIF and passes on every frame, also while
     the network runs, and writes a frame into the first buffer when asked
-    (request(), wait()). With two, the host re-arms after each frame (next()),
+    (request(), wait()). It also follows the sensor into the full-size mode
+    (MODES) when the Pi takes a full-size photo, and back; frames for the
+    host come only from the preview mode. With two, the host re-arms after each frame (next()),
     so the Pi gets only the frames the host waits for.
     """
 
@@ -330,7 +389,8 @@ class Sensor:
         @param chip    the Chip
         @param bufs    two frame buffers (addresses in DDR), or three for the
                        monitor's camera service: frames for the host go into the first
-        @param options more raspistill options (e.g. fixed exposure -ss 30000 -ag 4)
+        @param options more raspistill options (e.g. fixed exposure -ss 30000 -ag 4); without
+                       -md, mode 4 (1640 x 1232) is used
         @param output  pass the frames on to the Pi
         """
         self.chip, self.bufs, self.options, self.output = chip, list(bufs), list(options), output
@@ -361,14 +421,39 @@ class Sensor:
             if self.output:
                 start_output(self.chip, self.bufs[-1])
             if self.on_chip:
+                regs = output_registers(self.chip) if self.output else None
+                blocks = [
+                    mode_block(w, h, b, regs)
+                    for (w, h), b in zip(MODES, (self.bufs[1:], FULL_BUFS))
+                ]
+                cmds = [
+                    ("w", CAM + 0x100 + 0x600 * m + 4 * k, v)
+                    for m, block in enumerate(blocks)
+                    for k, v in enumerate(block)
+                ]
                 state = [HEIGHT + EMBEDDED, self.chip.peek(CIF + 0x20), self.writing] + self.bufs
-                state += [0, 0, WIDTH * 2 * HEIGHT, WIDTH * 2, int(self.output)]
+                state += [
+                    0,
+                    0,
+                    WIDTH * 2 * HEIGHT,
+                    WIDTH * 2,
+                    int(self.output),
+                    0,
+                    len(blocks),
+                    0,
+                    0,
+                    0,
+                    0,
+                ]
+                self.chip.script(cmds)
                 # the monitor runs a script without serving the camera in between; on goes last
                 self.chip.script(
                     [("w", CAM + 4 + 4 * i, v) for i, v in enumerate(state)] + [("w", CAM_ON, 1)]
                 )
             self.proc = subprocess.Popen(
-                ["raspistill", "-n", "-md", "4", "-t", "0"] + self.options,
+                ["raspistill", "-n", "-t", "0"]
+                + ([] if "-md" in self.options else ["-md", "4"])
+                + self.options,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -436,6 +521,10 @@ class Sensor:
     def frames(self):
         """@brief Frames the monitor has passed on so far (since the last restart)."""
         return self.chip.peek(CAM_FRAMES)
+
+    def switches(self):
+        """@brief Sensor mode switches the monitor has followed (since the last restart)."""
+        return self.chip.peek(CAM_SWITCHES)
 
     def frame_in(self, buf):
         """@brief Wait until a whole frame is in @p buf (one of the two); returns False

@@ -158,6 +158,14 @@ static inline void reg_write64(u32 addr, u32 lo, u32 hi)
  * set is a wait until any bit of the value is set (the PLL lock).
  */
 #define CAM_MODE_BLOCK(m)	(CAM + 0x100 + 0x600 * (m))	/* two fit before RESULT */
+
+/*
+ * Profiling of run_program(): with PROF_MAGIC at PROF_ON, the loop count of
+ * each entry's wait (DMA or SHAVEs) is stored at PROF_AT + 4 * entry.
+ */
+#define PROF_ON		(CAM + 0xE00)
+#define PROF_AT		(CAM + 0xE04)
+#define PROF_MAGIC	0x50524F46u	/* "PROF" */
 #define MIPI_RX0_HEADER	0x30C00338u	/* last packet header of receiver 0: type << 24 | words << 8 */
 #define CSI2_RAW10	0x2b
 
@@ -580,12 +588,17 @@ BOOT_TEXT u32 run_program(u32 prog, u32 count);
  * - 4: candidate boxes from the detection heads, parameter block at a
  *      (decode_heads()); fails if there was not room for all rows.
  *
+ * With profiling on (#PROF_ON), the number of wait loops of each entry is
+ * stored for the Pi (0 for entries that do not wait).
+ *
  * @param prog  address of the first entry
  * @param count number of entries
  * @return 0 when all entries ran, otherwise index+1 of the failed entry
  */
 u32 run_program(u32 prog, u32 count)
 {
+	u32 prof = reg_read(PROF_ON) == PROF_MAGIC ? reg_read(PROF_AT) : 0;
+
 	for (u32 i = 0; i < count; i++, prog += 16) {
 		u32 kind = reg_read(prog), a = reg_read(prog + 4);
 		u32 b = reg_read(prog + 8), c = reg_read(prog + 12);
@@ -638,6 +651,8 @@ u32 run_program(u32 prog, u32 count)
 		} else {
 			return i + 1;
 		}
+		if (prof)
+			reg_write(prof + 4 * i, 20000000 - timeout);
 	}
 	return 0;
 }

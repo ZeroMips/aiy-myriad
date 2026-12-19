@@ -6,7 +6,7 @@ their own model format. This repository boots **our own code** on the chip, from
 
 - C functions compiled for the SHAVEs, on all 12 cores, with the internal DMA between DDR and CMX
 - an image filter, a small MNIST network and the full **YOLOX-Tiny** object detector:
-  **272 ms per 416x416 picture**, every one of the 11.8 million intermediate values bit-exact to a simulation on a Linux machine,
+  **228 ms per 416x416 picture**, every one of the 11.8 million intermediate values bit-exact to a simulation on a Linux machine,
   same detections as the original 32-bit network
 
 It is a hobby research project, not a product: the code is terse, the notes below are lab notes, and things may break.
@@ -54,7 +54,10 @@ python3 host/yolox.py build/yolox/yolox_tiny.onnx build/yolox/cam -cam   # plan 
 ./kit.sh "t_live.py cam 20 -save" build/probe_monitord.mvcmd build/yolo.prog \
     build/yolox/cam.blob build/yolox/cam.meta
 ```
-About 0.42 s per frame (2.4 fps; the network 284 ms). The monitor passes every frame on to the Pi, also
+`t_live.py` also has `-led` (the button's LED shows whether a person is seen, a debug indicator) and `-view`
+(a web page on port 8080 with the picture the network sees and its boxes, to aim the camera; it slows the
+network loop to about 1.7 fps because the picture is fetched for each shown frame).
+About 0.35 s per frame (2.9 fps; the network about 230 ms). The monitor passes every frame on to the Pi, also
 while the network runs, and picks out the candidate boxes on the chip. `kit/camera.py` has the camera
 path; the register values come from running Google's firmware functions in `host/lemu.py`
 (`host/mipiinit.py`, `host/txinit.py`; needs the firmware). Never give raspistill `-o /dev/null` as root
@@ -81,12 +84,16 @@ The early GPIO-recording tools (`run.sh`, `kit/dump.py`, `host/mkdump.py`, `host
 Details, measured register facts and every trap found on the way: [docs/lab-notes.md](docs/lab-notes.md).
 
 ## Status
-Works: boot over SPI, 600 MHz, DDR, all 12 SHAVEs, SPI and internal DMA, YOLOX-Tiny (272 ms, bit-exact),
+Works: boot over SPI, 600 MHz, DDR, all 12 SHAVEs, SPI and internal DMA, YOLOX-Tiny (228 ms, bit-exact),
 the camera (MIPI in, frames in DDR, every frame passed on to the Pi) and live YOLOX on camera frames
-(2.4 fps, boxes picked out on the LEON).
+(2.9 fps, boxes picked out on the LEON).
+Speed: the convolutions use the vector unit's multiply-accumulate instructions, which the compiler never emits,
+in a software-pipelined assembly loop (1.63 cycles per vector multiply-accumulate; 280 -> 228 ms, and closer to a
+32-bit reference than before). Findings (three interleaved accumulators, a 7-cycle gap the assembler does not
+enforce, no 128-bit loads, an on-chip profile of where the time goes, a planner cost model fitted to it, sharing
+weights between SHAVEs) are in the lab notes, section "Speed".
 Open:
 - SHAVE 0 misbehaves while DMA and computation overlap, so YOLOX uses SHAVEs 1-11.
-- The compiled inner loop does about 2.3 multiplications per cycle; the hardware can do 8.
 - Full-size sensor modes (`raspistill -md 0` and the like): the monitor follows the switch, but the stills
   come out mixed, because the Pi switches before we can see it (Google uses an I2C sniffer for that).
   Use `-md 4`, the default: full-size stills are then the 1640 x 1232 image upscaled. See the lab notes.

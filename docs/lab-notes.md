@@ -239,3 +239,92 @@ Open: SHAVE 0; hand-written inner loop (now ~2.3 multiplications per cycle, the 
 - **Decision: stay with `-md 4`** (the default of `kit/camera.py`): full-size stills are the binned
   1640 x 1232 image upscaled, which looks fine, and detection never needs the full mode. An I2C sniffer
   is not planned; the mode switch code stays in.
+
+## Speed: where the time goes, multiply-accumulate (2026-12-18)
+- Per-layer times (`t_yolo.py t11 p1.raw - -v`, about 4 ms Pi round trip per layer subtracted)
+  against each convolution's multiplications: overall **1.84 multiplications per cycle per SHAVE**
+  (11 SHAVEs, 600 MHz). The ceiling of today's loop (`VAU.MUL.f16` + `VAU.ADD.f16`, one vector
+  instruction per cycle) is 4. The big 3x3 layers reach ~2.5 (the four 96->96 at 52x52 of the head:
+  55 ms together); several 1x1 layers only 0.15-0.9 (720: 96->96 at 52x52, 25 M multiplications,
+  12 ms measured, 3 ms planned; also 724, 729, 733, 737): there the arithmetic is not the problem.
+- The vector unit's multiply-accumulate (`shave/src/mact.c`, `kit/t_mact.py`): `VAU.MACPZ.f16 a b`
+  starts, `VAU.MACP.f16 a b` adds, `VAU.MACPW.f16 d a b` adds and writes. Inline asm with `"r"`
+  constraints gives vector registers; there are no compiler builtins.
+  - With 3 NOPs between them: product rounded to 16 bits, then the sum rounded, exactly as
+    `MUL`/`ADD` in yolo.c (800 of 800 lanes).
+  - Back to back (1 per cycle): **three interleaved accumulators**, term i goes to chain i mod 3
+    (each chain rounds products and sums to 16 bits); the final MACPW gives
+    ((chain c+1 + chain c+2) + chain c), c = chain of the last term: 2400 of 2400 lanes for 8 terms
+    (`mact.npy` analysis). MACPZ clears only its own chain, so a fresh sum needs 3 MACPZ in a row.
+    Exactly one NOP between gives garbage; 2 NOPs behave like back to back.
+  - Speed: back-to-back MACP issues like MUL (about 1.2 cycles per instruction with loop overhead).
+  - There is one accumulator: one output place at a time.
+- **No 128-bit loads on the MA2450**: `LSU0.LD/LDI/LDO/LDX.128` are rejected by the assembler for
+  ma2450 (Myriad X only); a vector load takes both load units (`LD.64.L` + `LD.64.H`). A MAC with a
+  fresh weight vector therefore costs 3 load-unit slots (load + lane broadcast `SWZV8`): 1.5 cycles.
+  With 8 weight vectors kept in registers and 4 places taking turns on the accumulator (partial sum
+  fed back as one more term), about 9 cycles per 64 lane-multiplications instead of 16: at most 1.8x
+  on the inner loop, in hand-written assembly.
+- **Profile of the real run** (`kit/t_prof.py NET IMG`, monitor `PROF_ON`: each waiting program entry
+  stores its loop count, scaled with the whole run's time, 0.65 us per loop): of 280 ms, **190 ms
+  waiting for the SHAVEs, 90 ms waiting for DMA**. The "slow 1x1 layers" above were an artefact of
+  running layer by layer (no overlap, Pi round trips): in the real run they are not slow. Largest
+  SHAVE waits: the four 3x3 head layers 13.3 ms each, the first conv (507) 11.8 ms; largest DMA
+  waits: 637 (1x1 768->384, weights) 8.3 ms, then 1-4 ms in many layers.
+- The compiled inner loop takes ~98 cycles per input plane (4 places, 64 vector instructions);
+  unrolling it by 2 gives ~94: the compiler's scheduling is the limit, not the loop structure.
+- **MAC blocks for the kernel** (`host/mkmact3.py` writes `shave/src/mact3.c`, test
+  `kit/t_mact3.py`): 4 places take turns on the accumulator; a place's block is its partial sum
+  times 1 (MACPZ), then the products of 1 or 2 planes (8 or 16 terms, lane broadcast with
+  `LSU0.SWZV8` in the same bundle), the first three MACPZ, the last MACPW. Results equal the model
+  (chain t mod 3, 16-bit rounding with flush to zero, ((c+1)+(c+2))+c) for 17- and 9-term blocks,
+  3200 of 3200 each, **if the next block waits 7 cycles after a MACPW**; the assembler accepts 5,
+  but with 5 or 6 the following blocks are wrong (0 of 2400). Cost: 2 planes = 96 cycles for 4
+  places (48 per plane, about 2x the compiled loop), 1 plane = 64.
+- **First MAC kernel** (`conv_cell4()` in `shave/src/yolo.c`, blocks in `shave/src/macblock.h`: one
+  inline-asm statement per pair of planes, 4 places; the host build uses the chain model): the whole
+  network on the chip is **bit-exact** with the new simulation (11,793,496 of 11,793,496 values,
+  layer by layer and in one go), same boxes. Whole network 280 -> **266.8 ms** (SHAVE waits 190 ->
+  177 ms). Bonus: **more accurate** against onnxruntime (mean relative error per layer 3.2 % ->
+  1.3 %, worst layer 6.4 % -> 2.1 %, no layer worse): three interleaved sums collect less
+  rounding error.
+  - Why only 5 %: `kit/t_mact4.py` (`shave/src/mact4.c`) times the blocks: MAC_PAIR 163 cycles per
+    round (2.55 per vector MAC), MAC_ONE 115, an empty asm loop 33. Each asm statement ends with
+    a compiler `NOP SYNC`; loads (24 vectors) and their latency come before the first MAC; plus
+    C pointer arithmetic. The MAC blocks themselves are 96 cycles of the 163.
+  - Seen after some layers (81, 84, 85, 91): SHAVE status bit 0x800, results still exact; meaning
+    unknown so far.
+- **Assembly loop** (`shave/src/macloop.h`, generated by `host/mkmacloop.py`): one asm statement per
+  kernel position runs all pairs of planes, software-pipelined (the next pair's 24 vector loads sit
+  in free load-unit slots between the MAC blocks): **100 cycles per pair** (96 MAC + 4), 1.63
+  cycles per vector MAC at 16 pairs, about 75 cycles per call. Whole network 266.8 -> **234.7 ms**,
+  still bit-exact (11,793,496 values), SHAVE waits 177 -> 144 ms (head 3x3 layers 12.1 -> 9.6 ms
+  each); live 2.43 -> 2.63 fps.
+  - Pitfall: **the compiler ignores clobbers of integer registers** (it kept its loop counter in
+    i2 and a pointer in i6 across the asm; the SHAVE hung). Integer registers must be asm operands
+    (`"+r"` variables); vector clobbers are respected.
+  - The loads of the last iteration read one pair beyond the data (results unused).
+- **DMA waits / planner cost model** (`host/yolox.py`): the 91 ms of DMA waits split up (per
+  program entry, `kit/t_prof.py` now also writes `profraw.txt`) as ~36-54 ms overlapped with
+  computing (not lost), ~19-23 ms after the SHAVEs in single-buffered layers, ~17.5 ms first fetch
+  of each layer, ~14 ms where a transfer outlasts its step. The planner's model was far off
+  (estimate 423 ms for a 235 ms run): it assumed 600 MB/s and the old kernel's cycles. Fitted to
+  the profile: **~2.6 GB/s, ~1.1 us per DMA order, ~0.08 us per line**; convolution cycles from
+  the MAC loop (100 per pair of planes, 80 per kernel position, 200 per cell of 4 places).
+  Estimate now 200 ms; the planner picks other tilings: **235 -> 228 ms**, live **2.63 -> 2.87
+  fps**, bit-exact with the simulation of the new plan.
+  - Partial double buffering: an input that stays the same for a SHAVE's whole run gets one
+    buffer, only the others and the output get two. Correct, but almost no gain (227.9 ms): the
+    big layers (e.g. 637: 55 KB of 3x3 weights per group of 8 outputs, 88 KB data area per
+    SHAVE) do not fit twice in any form; they are limited by memory, not by scheduling.
+  - The result depends on the tiling: places at the right end of a row go through the C kernel
+    for one place (MUL/ADD, other rounding). A new plan needs a new simulation reference.
+- **Shared weights?** `kit/t_shared.py` runs the MAC loop (16 pairs) with the weights in another
+  slice (SHAVE 0's data area): one SHAVE 104 cycles per pair, as with its own copy; results
+  always correct (the core waits for late loads). But **11 SHAVEs on one copy: 302 cycles per
+  pair** (one slice delivers roughly 8 bytes per cycle; 11 x 256 bytes of weights per pair do not
+  fit). Small groups are fine: 2 SHAVEs per copy 104.7, 3: 109.6, 4: 113.8 cycles per pair.
+  So one shared copy for all is out; pairs of SHAVEs sharing a copy in one of their slices would
+  halve weight traffic and weight memory per SHAVE (room for double buffering in the big layers).
+- Other candidates: first fetch of a layer during the previous layer (17.5 ms); MAC kernel for the
+  single places too (bit-exact independent of tiling).

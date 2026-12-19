@@ -219,12 +219,117 @@ INLINE void conv_cell(const half8 *in, int plane, int tw, int planes, int k,
 	}
 }
 
-/** conv_cell() for 4 neighbouring output places. */
+/*
+ * Multiply-accumulate blocks for 4 output places (conv_cell4()).
+ *
+ * The vector unit has one accumulator (VAU.MACPZ/MACP/MACPW.f16, no
+ * compiler support). The 4 places take turns: a place's block is its
+ * partial sum times 1, then the products of 1 or 2 input planes (lane i of
+ * the input broadcast with LSU0.SWZV8 times weight vector i), back to back,
+ * one per cycle. Measured on the chip (kit/t_mact3.py): term t of a block
+ * goes to accumulator chain t mod 3 (the first three are MACPZ, each starts
+ * its chain), products and sums are rounded to 16 bits (with the flush to
+ * zero), and the last instruction (MACPW) returns
+ * ((chain c+1 + chain c+2) + chain c), c the chain of the last term. After
+ * a MACPW the next block must wait 7 cycles (the assembler accepts 5; 5 or
+ * 6 give wrong sums on the chip).
+ */
+
+#ifdef HOST
+
+/** @brief The accumulator's result for @p n terms (model of the chip). */
+static half8 mac_chain(const half8 *terms, int n)
+{
+	half8 ch[3];
+	int c = (n - 1) % 3;
+
+	for (int t = 0; t < n; t++)
+		ch[t % 3] = t < 3 ? terms[t] : ADD(ch[t % 3], terms[t]);
+	return ADD(ADD(ch[(c + 1) % 3], ch[(c + 2) % 3]), ch[c]);
+}
+
+/**
+ * @brief One place's block: @p acc, then @p planes planes of input @p x
+ *        (planes @p plane vectors apart) times the weights @p w.
+ */
+static half8 mac_block(half8 acc, const half8 *x, int plane, int planes,
+		       const half8 *w)
+{
+	half8 terms[17];
+
+	terms[0] = acc;
+	for (int q = 0; q < planes; q++) {
+		half8 v = x[q * plane];
+
+		for (int i = 0; i < 8; i++)
+			terms[1 + 8 * q + i] = MUL(w[8 * q + i], SPLAT(v, i));
+	}
+	return mac_chain(terms, 1 + 8 * planes);
+}
+
+#define MAC_PAIR()							\
+	do {								\
+		a0 = mac_block(a0, q, plane, 2, w);			\
+		a1 = mac_block(a1, q + s, plane, 2, w);			\
+		a2 = mac_block(a2, q + 2 * s, plane, 2, w);		\
+		a3 = mac_block(a3, q + 3 * s, plane, 2, w);		\
+	} while (0)
+
+#define MAC_ONE()							\
+	do {								\
+		a0 = mac_block(a0, q, plane, 1, w);			\
+		a1 = mac_block(a1, q + s, plane, 1, w);			\
+		a2 = mac_block(a2, q + 2 * s, plane, 1, w);		\
+		a3 = mac_block(a3, q + 3 * s, plane, 1, w);		\
+	} while (0)
+
+#else /* SHAVE */
+
+#include "macblock.h"
+#include "macloop.h"
+
+#endif
+
+/**
+ * @brief Convolution for one group of 8 output channels at 4 neighbouring
+ *        output places, with the multiply-accumulate blocks above (the
+ *        parameters as conv_cell()).
+ */
 __attribute__((noinline))
 static void conv_cell4(const half8 *in, int plane, int tw, int planes, int k,
 		       int s, const half8 *w, half8 *out, int act)
 {
-	conv_cell(in, plane, tw, planes, k, s, w, out, 4, act);
+	half8 a0 = *w++, a1 = a0, a2 = a0, a3 = a0;
+#ifndef HOST
+	half8 one = ALL(1);
+#endif
+
+	for (int ky = 0; ky < k; ky++) {
+		for (int kx = 0; kx < k; kx++) {
+			const half8 *q = in + ky * tw + kx;
+			int p = 0;
+
+#ifdef HOST
+			for (; p + 2 <= planes; p += 2, q += 2 * plane, w += 16)
+				MAC_PAIR();
+#else
+			if (planes >= 2) {
+				p = planes & ~1;
+				MAC_LOOP(p / 2);
+				q += p * plane;
+				w += 8 * p;
+			}
+#endif
+			if (p < planes) {
+				MAC_ONE();
+				w += 8;
+			}
+		}
+	}
+	out[0] = act ? silu(a0) : a0;
+	out[1] = act ? silu(a1) : a1;
+	out[2] = act ? silu(a2) : a2;
+	out[3] = act ? silu(a3) : a3;
 }
 
 /** conv_cell() for a single output place. */

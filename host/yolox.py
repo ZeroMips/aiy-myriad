@@ -56,8 +56,12 @@ SHAVES = [int(x) for x in os.environ.get("SHAVES", "1,2,3,4,5,6,7,8,9,10,11").sp
 NSHAVES = len(SHAVES)
 ## Data area in each SHAVE's slice.
 DATA, DATA_SIZE = 0x8000, 0x16000
-## Cost model: SHAVE clock, DMA bytes per second, cost of one DMA order.
-CLOCK, BANDWIDTH, ORDER_COST = 600e6, 600e6, 0.3e-6
+## Cost model: SHAVE clock, DMA bytes per second, cost of one DMA order and of one line
+## (fitted to kit/t_prof.py measurements).
+CLOCK, BANDWIDTH, ORDER_COST, LINE_COST = 600e6, 2.6e9, 1.1e-6, 0.08e-6
+## Convolution cycles (shave/src/macloop.h): per pair of planes, odd plane, call per kernel
+## position, rest of a cell of 4 places (SiLU, stores, loop).
+PAIR_CYCLES, ONE_CYCLES, CALL_CYCLES, CELL4_CYCLES = 100, 115, 80, 200
 ## Words of one job, in the order of struct job in shave/src/yolo.c.
 JOB_FIELDS = (
     "op",
@@ -361,13 +365,16 @@ def conv_jobs(l, nh, nw, ng, major):
                     )
 
                 c = src_t["c"]
+                # 4 places: per kernel position the assembly loop (100 cycles per pair of
+                # planes, MAC_ONE for an odd plane) and its call; 1 place: the C kernel
+                cell4 = (
+                    k * k * (c // 2 * PAIR_CYCLES + c % 2 * ONE_CYCLES + CALL_CYCLES) + CELL4_CYCLES
+                )
+                cell1 = k * k * (c * 54 + 12) + 90
                 if not (k == 1 and s == 1):
-                    cells = (
-                        ow // 4 * (k * k * (c * 111 + 12) + 190)
-                        + ow % 4 * (k * k * (c * 54 + 12) + 90)
-                    ) * oh
+                    cells = (ow // 4 * cell4 + ow % 4 * cell1) * oh
                 else:
-                    cells = (ow * oh // 4) * (c * 111 + 200) + (ow * oh % 4) * (c * 54 + 100)
+                    cells = (ow * oh // 4) * cell4 + (ow * oh % 4) * cell1
                 jobs.append(
                     dict(
                         tile=(y0, x0),
@@ -599,16 +606,27 @@ def schedule(jobs, double):
     still there from the previous job is not fetched again.
 
     @param jobs   the jobs, in order
-    @param double True: double buffering (fetch the next step while computing)
-    @return dict(steps, dbl, t, tc, tio, nord) or None if the buffers do not fit;
-            steps: [[(shave index, job, [(addr, fetch fn or None, bytes)], out addr)]]
+    @param double True: double buffering (fetch the next step while computing); an input
+                  that stays the same during each SHAVE's run then has a single buffer
+    @return dict(steps, dbl, t, tc, tio, nord, per_step) or None if the buffers do not fit;
+            steps: [[(shave index, job, [(addr, fetch fn or None, bytes)], out addr)]];
+            per_step: [(bytes fetched, fetch orders, bytes stored, store orders,
+            most estimated cycles of a job, lines fetched, lines stored)]
     """
     sizes = buffer_sizes(jobs)
-    total = sum(sizes)
-    if total > (DATA_SIZE // 2 if double else DATA_SIZE):
-        return None
     n = len(jobs)
     runs = [jobs[i * n // NSHAVES : (i + 1) * n // NSHAVES] for i in range(NSHAVES)]
+    nq = len(sizes) - 1
+    # with double buffering, an input that stays the same for each SHAVE's whole run has a
+    # single buffer (fetched before the first step); the others and the output get two
+    fixed = [
+        bool(double) and all(len({j["ins"][q][0] for j in run}) <= 1 for run in runs)
+        for q in range(nq)
+    ]
+    fixed_size = sum(sizes[q] for q in range(nq) if fixed[q])
+    half = sum(sizes[q] for q in range(nq) if not fixed[q]) + sizes[-1]
+    if fixed_size + (2 if double else 1) * half > DATA_SIZE:
+        return None
     steps = []
     holds = {}
     for s in range(max(map(len, runs))):
@@ -618,21 +636,47 @@ def schedule(jobs, double):
                 continue
             j = runs[i][s]
             buf = s % 2 if double else 0
-            a = DATA + buf * DATA_SIZE // 2
+            a, b = DATA, DATA + fixed_size + buf * half
             placed = []
             for q, (key, fn, nbytes, _) in enumerate(j["ins"]):
-                new = holds.get((i, buf, q)) != key
-                holds[i, buf, q] = key
-                placed.append((a, fn if new else None, nbytes if new else 0))
-                a += sizes[q]
-            step.append((i, j, placed, a))
+                slot = 0 if fixed[q] else buf
+                new = holds.get((i, slot, q)) != key
+                holds[i, slot, q] = key
+                if fixed[q]:
+                    placed.append((a, fn if new else None, nbytes if new else 0))
+                    a += sizes[q]
+                else:
+                    placed.append((b, fn if new else None, nbytes if new else 0))
+                    b += sizes[q]
+            step.append((i, j, placed, b))
         steps.append(step)
+
+    def flat(r):
+        return r if isinstance(r[0], list) else [r]
+
+    def lines(r):
+        """lines moved by orders: bytes per plane / line bytes x planes"""
+        return sum(o[4] // max(o[6], 1) * (o[5] + 1) for o in flat(r))
+
+    for x in steps:
+        for _, j, _, _ in x:
+            if "lines" not in j:  # per job once: lines of each input, lines of the output
+                j["lines"] = [lines(fn(0)) if fn else 0 for _, fn, _, _ in j["ins"]], lines(
+                    j["out"](0)
+                )
+
     t_in = [
         sum(p[2] for x in st for p in x[2]) / BANDWIDTH
         + ORDER_COST * sum(p[1] is not None for x in st for p in x[2])
+        + LINE_COST * sum(x[1]["lines"][0][q] for x in st for q, p in enumerate(x[2]) if p[1])
         for st in steps
     ]
-    t_out = [sum(x[1]["osize"] for x in st) / BANDWIDTH + ORDER_COST * len(st) for st in steps]
+    t_out = [
+        sum(x[1]["osize"] for x in st) / BANDWIDTH
+        + ORDER_COST * len(st)
+        + LINE_COST * sum(x[1]["lines"][1] for x in st)
+        for st in steps
+    ]
     t_calc = [max(x[1]["cyc"] for x in st) / CLOCK + 3e-6 for st in steps]
     k = len(steps)
 
@@ -648,8 +692,26 @@ def schedule(jobs, double):
     else:
         t = t_in[0] + t_out[-1] + (sum(t_calc) + sum(t_in[1:]) + sum(t_out[:-1]))
     orders = sum(sum(p[1] is not None for x in st for p in x[2]) + 3 * len(st) for st in steps)
+    per_step = [
+        (
+            sum(p[2] for x in st for p in x[2]),
+            sum(p[1] is not None for x in st for p in x[2]),
+            sum(x[1]["osize"] for x in st),
+            len(st),
+            max(x[1]["cyc"] for x in st),
+            sum(x[1]["lines"][0][q] for x in st for q, p in enumerate(x[2]) if p[1]),
+            sum(x[1]["lines"][1] for x in st),
+        )
+        for st in steps
+    ]
     return dict(
-        steps=steps, dbl=double, t=t, tc=sum(t_calc), tio=sum(t_in) + sum(t_out), nord=orders
+        steps=steps,
+        dbl=double,
+        t=t,
+        tc=sum(t_calc),
+        tio=sum(t_in) + sum(t_out),
+        nord=orders,
+        per_step=per_step,
     )
 
 
@@ -858,6 +920,8 @@ for n, (l, plan) in enumerate(plans):
             first=first,
             count=len(prog) - first,
             est=plan["t"],
+            dbl=plan["dbl"],
+            per_step=plan["per_step"],
             outs=[l["out"]] + l.get("extra", []) if last_part and l["op"] != "camera" else [],
         )
     )

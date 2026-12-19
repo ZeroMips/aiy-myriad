@@ -10,6 +10,8 @@ their own model format. This repository boots **our own code** on the chip, from
   same detections as the original 32-bit network
 
 It is a hobby research project, not a product: the code is terse, the notes below are lab notes, and things may break.
+It was developed together with Claude Code (Anthropic's coding assistant): Claude wrote most of the code and notes,
+Dirk Eibach directed the work, did the hardware side and ran every test on the kit.
 Nothing is flashed: our program lives in RAM, and a reboot of the Pi brings Google's firmware and driver back.
 
 ## What you need

@@ -146,6 +146,22 @@ def operands(line):
     return re.sub(r"(?<![.\w])i\d+\b", lambda m: OPERANDS[m.group(0)], line)
 
 
+def literal(line):
+    """@brief A bundle as one or two string literals of the macro (split at a || if it is long)."""
+    if len(line) <= 70 or " || " not in line:
+        return '\t"%s\\n\\t"\t\\\n' % line
+    cut = min(
+        (m.start() for m in re.finditer(r" \|\| ", line)), key=lambda i: abs(i - len(line) // 2)
+    )
+    return '\t"%s ||"\t\\\n\t"%s\\n\\t"\t\\\n' % (line[:cut], line[cut + 3 :])
+
+
+def wrap(items, per_line=7):
+    """@brief Comma separated @p items over several lines of the macro."""
+    rows = [", ".join(items[i : i + per_line]) for i in range(0, len(items), per_line)]
+    return (",\t\\\n\t  ").join(rows)
+
+
 def main():
     for extra in range(0, 40):
         result = schedule(extra)
@@ -153,8 +169,8 @@ def main():
             break
     period, body = result
     lines = prologue() + [".Lmacloop%=:"] + body + ["NOP 7"]
-    text = "".join('\t"%s\\n\\t"\t\\\n' % operands(line) for line in lines)
-    clob = ", ".join('"v%d"' % i for i in range(24))
+    text = "".join(literal(operands(line)) for line in lines)
+    clob = wrap(['"v%d"' % i for i in range(24)])
     header = """// SPDX-License-Identifier: MIT
 /**
  * @file macloop.h
@@ -182,7 +198,8 @@ do {									\\
 	  [y0] "+r"(y0), [y1] "+r"(y1), [y2] "+r"(y2), [y3] "+r"(y3),	\\
 	  [wp] "+r"(wp), [cnt] "+r"(cnt)				\\
 	: [p2] "r"(32 * plane), [one] "r"(one)				\\
-	: "memory", %s);						\\
+	: "memory",							\\
+	  %s);							\\
 } while (0)
 """ % (
         period,

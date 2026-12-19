@@ -68,7 +68,9 @@ for j in range(4):
 A("NOP 6")
 
 body = "\n".join('\t\t\t "%s\\n\\t"' % s for s in out)
-clob = ", ".join('"v%d"' % i for i in range(29))
+clob = ",\n\t\t\t   ".join(
+    ", ".join('"v%d"' % i for i in range(k, min(k + 8, 29))) for k in range(0, 29, 8)
+)
 out_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "shave", "src", "mact3.c")
 open(out_path, "w").write("""// SPDX-License-Identifier: MIT
 /**
@@ -96,7 +98,8 @@ int mact3(u32 p)
 {
 	__asm__ volatile(
 %s
-			 : : "r"(p) : "memory", %s);
+			 : : "r"(p)
+			 : "memory", %s);
 	return 1;
 }
 """ % (GAP, body, clob))

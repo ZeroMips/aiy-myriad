@@ -9,20 +9,20 @@
  * in vectors), const half8 *w (weights), half8 one (all lanes 1).
  */
 
-/*
- * Load vector register @p v from operand @p ptr + @p lo bytes (both units;
- * @p hi = @p lo + 8, the assembler takes no expressions).
+/**
+ * @brief Load vector register @p v from operand @p ptr + @p lo bytes (both
+ *        units; @p hi = @p lo + 8, the assembler takes no expressions).
  */
 #define LDV(v, ptr, lo, hi)						\
 	"LSU0.LDO.64.L " v " " ptr " " #lo				\
 	" || LSU1.LDO.64.H " v " " ptr " " #hi "\n\t"
 
-/* Term: input @p x lane @p i times weight register @p w, accumulate @p op. */
+/** @brief Term: input @p x lane @p i times weight register @p w, accumulate with @p op. */
 #define TERM(op, x, i, w)						\
 	"LSU0.SWZV8 [" #i #i #i #i #i #i #i #i "] || VAU." op ".f16 "	\
 	x " " w "\n\t"
 
-/* Block of 1 plane: partial sum @p a, input @p x (weights v0..v7). */
+/** @brief Block of 1 plane: partial sum @p a, input @p x (weights v0..v7). */
 #define BLOCK1(a, x)							\
 	"VAU.MACPZ.f16 " a " %[one]\n\t"				\
 	TERM("MACPZ", x, 0, "v0") TERM("MACPZ", x, 1, "v1")		\
@@ -32,7 +32,7 @@
 	"LSU0.SWZV8 [77777777] || VAU.MACPW.f16 " a " " x " v7\n\t"	\
 	"NOP 7\n\t"
 
-/* Block of 2 planes: inputs @p x, @p y (weights v0..v15). */
+/** @brief Block of 2 planes: inputs @p x, @p y (weights v0..v15). */
 #define BLOCK2(a, x, y)							\
 	"VAU.MACPZ.f16 " a " %[one]\n\t"				\
 	TERM("MACPZ", x, 0, "v0") TERM("MACPZ", x, 1, "v1")		\

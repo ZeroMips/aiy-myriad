@@ -47,16 +47,25 @@ do {									\
 	"NOP 7\n\t"	\
 	".Lmacloop%=:\n\t"	\
 	"VAU.MACPZ.f16 %[a0] %[one] || IAU.ADD %[x0] %[x0] %[p2]\n\t"	\
-	"LSU0.SWZV8 [00000000] || VAU.MACPZ.f16 v16 v0 || IAU.ADD %[x1] %[x1] %[p2]\n\t"	\
-	"LSU0.SWZV8 [11111111] || VAU.MACPZ.f16 v16 v1 || IAU.ADD %[x2] %[x2] %[p2]\n\t"	\
-	"LSU0.SWZV8 [22222222] || VAU.MACP.f16 v16 v2 || IAU.ADD %[x3] %[x3] %[p2]\n\t"	\
-	"LSU0.SWZV8 [33333333] || VAU.MACP.f16 v16 v3 || IAU.ADD %[y0] %[y0] %[p2]\n\t"	\
-	"LSU0.SWZV8 [44444444] || VAU.MACP.f16 v16 v4 || IAU.ADD %[y1] %[y1] %[p2]\n\t"	\
-	"LSU0.SWZV8 [55555555] || VAU.MACP.f16 v16 v5 || IAU.ADD %[y2] %[y2] %[p2]\n\t"	\
-	"LSU0.SWZV8 [66666666] || VAU.MACP.f16 v16 v6 || IAU.ADD %[y3] %[y3] %[p2]\n\t"	\
+	"LSU0.SWZV8 [00000000] || VAU.MACPZ.f16 v16 v0 ||"	\
+	" IAU.ADD %[x1] %[x1] %[p2]\n\t"	\
+	"LSU0.SWZV8 [11111111] || VAU.MACPZ.f16 v16 v1 ||"	\
+	" IAU.ADD %[x2] %[x2] %[p2]\n\t"	\
+	"LSU0.SWZV8 [22222222] || VAU.MACP.f16 v16 v2 ||"	\
+	" IAU.ADD %[x3] %[x3] %[p2]\n\t"	\
+	"LSU0.SWZV8 [33333333] || VAU.MACP.f16 v16 v3 ||"	\
+	" IAU.ADD %[y0] %[y0] %[p2]\n\t"	\
+	"LSU0.SWZV8 [44444444] || VAU.MACP.f16 v16 v4 ||"	\
+	" IAU.ADD %[y1] %[y1] %[p2]\n\t"	\
+	"LSU0.SWZV8 [55555555] || VAU.MACP.f16 v16 v5 ||"	\
+	" IAU.ADD %[y2] %[y2] %[p2]\n\t"	\
+	"LSU0.SWZV8 [66666666] || VAU.MACP.f16 v16 v6 ||"	\
+	" IAU.ADD %[y3] %[y3] %[p2]\n\t"	\
 	"LSU0.SWZV8 [77777777] || VAU.MACP.f16 v16 v7 || IAU.INCS %[wp] 256\n\t"	\
-	"LSU0.SWZV8 [00000000] || VAU.MACP.f16 v17 v8 || LSU1.LDO.64.L v16 %[x0] 0 || IAU.INCS %[cnt] -1\n\t"	\
-	"LSU0.SWZV8 [11111111] || VAU.MACP.f16 v17 v9 || LSU1.LDO.64.H v16 %[x0] 8\n\t"	\
+	"LSU0.SWZV8 [00000000] || VAU.MACP.f16 v17 v8 ||"	\
+	" LSU1.LDO.64.L v16 %[x0] 0 || IAU.INCS %[cnt] -1\n\t"	\
+	"LSU0.SWZV8 [11111111] || VAU.MACP.f16 v17 v9 ||"	\
+	" LSU1.LDO.64.H v16 %[x0] 8\n\t"	\
 	"LSU0.SWZV8 [22222222] || VAU.MACP.f16 v17 v10\n\t"	\
 	"LSU0.SWZV8 [33333333] || VAU.MACP.f16 v17 v11\n\t"	\
 	"LSU0.SWZV8 [44444444] || VAU.MACP.f16 v17 v12\n\t"	\
@@ -79,8 +88,10 @@ do {									\
 	"LSU0.SWZV8 [55555555] || VAU.MACP.f16 v18 v5\n\t"	\
 	"LSU0.SWZV8 [66666666] || VAU.MACP.f16 v18 v6\n\t"	\
 	"LSU0.SWZV8 [77777777] || VAU.MACP.f16 v18 v7\n\t"	\
-	"LSU0.SWZV8 [00000000] || VAU.MACP.f16 v19 v8 || LSU1.LDO.64.L v18 %[x1] 0\n\t"	\
-	"LSU0.SWZV8 [11111111] || VAU.MACP.f16 v19 v9 || LSU1.LDO.64.H v18 %[x1] 8\n\t"	\
+	"LSU0.SWZV8 [00000000] || VAU.MACP.f16 v19 v8 ||"	\
+	" LSU1.LDO.64.L v18 %[x1] 0\n\t"	\
+	"LSU0.SWZV8 [11111111] || VAU.MACP.f16 v19 v9 ||"	\
+	" LSU1.LDO.64.H v18 %[x1] 8\n\t"	\
 	"LSU0.SWZV8 [22222222] || VAU.MACP.f16 v19 v10\n\t"	\
 	"LSU0.SWZV8 [33333333] || VAU.MACP.f16 v19 v11\n\t"	\
 	"LSU0.SWZV8 [44444444] || VAU.MACP.f16 v19 v12\n\t"	\
@@ -103,8 +114,10 @@ do {									\
 	"LSU0.SWZV8 [55555555] || VAU.MACP.f16 v20 v5\n\t"	\
 	"LSU0.SWZV8 [66666666] || VAU.MACP.f16 v20 v6\n\t"	\
 	"LSU0.SWZV8 [77777777] || VAU.MACP.f16 v20 v7\n\t"	\
-	"LSU0.SWZV8 [00000000] || VAU.MACP.f16 v21 v8 || LSU1.LDO.64.L v20 %[x2] 0\n\t"	\
-	"LSU0.SWZV8 [11111111] || VAU.MACP.f16 v21 v9 || LSU1.LDO.64.H v20 %[x2] 8\n\t"	\
+	"LSU0.SWZV8 [00000000] || VAU.MACP.f16 v21 v8 ||"	\
+	" LSU1.LDO.64.L v20 %[x2] 0\n\t"	\
+	"LSU0.SWZV8 [11111111] || VAU.MACP.f16 v21 v9 ||"	\
+	" LSU1.LDO.64.H v20 %[x2] 8\n\t"	\
 	"LSU0.SWZV8 [22222222] || VAU.MACP.f16 v21 v10\n\t"	\
 	"LSU0.SWZV8 [33333333] || VAU.MACP.f16 v21 v11\n\t"	\
 	"LSU0.SWZV8 [44444444] || VAU.MACP.f16 v21 v12\n\t"	\
@@ -120,26 +133,43 @@ do {									\
 	"NOP\n\t"	\
 	"VAU.MACPZ.f16 %[a3] %[one]\n\t"	\
 	"LSU0.SWZV8 [00000000] || VAU.MACPZ.f16 v22 v0\n\t"	\
-	"LSU0.SWZV8 [11111111] || VAU.MACPZ.f16 v22 v1 || LSU1.LDO.64.L v0 %[wp] 0\n\t"	\
-	"LSU0.SWZV8 [22222222] || VAU.MACP.f16 v22 v2 || LSU1.LDO.64.H v0 %[wp] 8\n\t"	\
-	"LSU0.SWZV8 [33333333] || VAU.MACP.f16 v22 v3 || LSU1.LDO.64.L v1 %[wp] 16\n\t"	\
-	"LSU0.SWZV8 [44444444] || VAU.MACP.f16 v22 v4 || LSU1.LDO.64.H v1 %[wp] 24\n\t"	\
-	"LSU0.SWZV8 [55555555] || VAU.MACP.f16 v22 v5 || LSU1.LDO.64.L v2 %[wp] 32\n\t"	\
-	"LSU0.SWZV8 [66666666] || VAU.MACP.f16 v22 v6 || LSU1.LDO.64.H v2 %[wp] 40\n\t"	\
-	"LSU0.SWZV8 [77777777] || VAU.MACP.f16 v22 v7 || LSU1.LDO.64.L v3 %[wp] 48\n\t"	\
-	"LSU0.SWZV8 [00000000] || VAU.MACP.f16 v23 v8 || LSU1.LDO.64.H v3 %[wp] 56\n\t"	\
-	"LSU0.SWZV8 [11111111] || VAU.MACP.f16 v23 v9 || LSU1.LDO.64.L v4 %[wp] 64\n\t"	\
-	"LSU0.SWZV8 [22222222] || VAU.MACP.f16 v23 v10 || LSU1.LDO.64.H v4 %[wp] 72\n\t"	\
-	"LSU0.SWZV8 [33333333] || VAU.MACP.f16 v23 v11 || LSU1.LDO.64.L v5 %[wp] 80\n\t"	\
-	"LSU0.SWZV8 [44444444] || VAU.MACP.f16 v23 v12 || LSU1.LDO.64.H v5 %[wp] 88\n\t"	\
-	"LSU0.SWZV8 [55555555] || VAU.MACP.f16 v23 v13 || LSU1.LDO.64.L v6 %[wp] 96\n\t"	\
-	"LSU0.SWZV8 [66666666] || VAU.MACP.f16 v23 v14 || LSU1.LDO.64.H v6 %[wp] 104\n\t"	\
-	"LSU0.SWZV8 [77777777] || VAU.MACPW.f16 %[a3] v23 v15 || LSU1.LDO.64.L v7 %[wp] 112\n\t"	\
+	"LSU0.SWZV8 [11111111] || VAU.MACPZ.f16 v22 v1 ||"	\
+	" LSU1.LDO.64.L v0 %[wp] 0\n\t"	\
+	"LSU0.SWZV8 [22222222] || VAU.MACP.f16 v22 v2 ||"	\
+	" LSU1.LDO.64.H v0 %[wp] 8\n\t"	\
+	"LSU0.SWZV8 [33333333] || VAU.MACP.f16 v22 v3 ||"	\
+	" LSU1.LDO.64.L v1 %[wp] 16\n\t"	\
+	"LSU0.SWZV8 [44444444] || VAU.MACP.f16 v22 v4 ||"	\
+	" LSU1.LDO.64.H v1 %[wp] 24\n\t"	\
+	"LSU0.SWZV8 [55555555] || VAU.MACP.f16 v22 v5 ||"	\
+	" LSU1.LDO.64.L v2 %[wp] 32\n\t"	\
+	"LSU0.SWZV8 [66666666] || VAU.MACP.f16 v22 v6 ||"	\
+	" LSU1.LDO.64.H v2 %[wp] 40\n\t"	\
+	"LSU0.SWZV8 [77777777] || VAU.MACP.f16 v22 v7 ||"	\
+	" LSU1.LDO.64.L v3 %[wp] 48\n\t"	\
+	"LSU0.SWZV8 [00000000] || VAU.MACP.f16 v23 v8 ||"	\
+	" LSU1.LDO.64.H v3 %[wp] 56\n\t"	\
+	"LSU0.SWZV8 [11111111] || VAU.MACP.f16 v23 v9 ||"	\
+	" LSU1.LDO.64.L v4 %[wp] 64\n\t"	\
+	"LSU0.SWZV8 [22222222] || VAU.MACP.f16 v23 v10 ||"	\
+	" LSU1.LDO.64.H v4 %[wp] 72\n\t"	\
+	"LSU0.SWZV8 [33333333] || VAU.MACP.f16 v23 v11 ||"	\
+	" LSU1.LDO.64.L v5 %[wp] 80\n\t"	\
+	"LSU0.SWZV8 [44444444] || VAU.MACP.f16 v23 v12 ||"	\
+	" LSU1.LDO.64.H v5 %[wp] 88\n\t"	\
+	"LSU0.SWZV8 [55555555] || VAU.MACP.f16 v23 v13 ||"	\
+	" LSU1.LDO.64.L v6 %[wp] 96\n\t"	\
+	"LSU0.SWZV8 [66666666] || VAU.MACP.f16 v23 v14 ||"	\
+	" LSU1.LDO.64.H v6 %[wp] 104\n\t"	\
+	"LSU0.SWZV8 [77777777] || VAU.MACPW.f16 %[a3] v23 v15 ||"	\
+	" LSU1.LDO.64.L v7 %[wp] 112\n\t"	\
 	"LSU0.LDO.64.H v7 %[wp] 120 || LSU1.LDO.64.L v8 %[wp] 128\n\t"	\
 	"LSU0.LDO.64.H v8 %[wp] 136 || LSU1.LDO.64.L v9 %[wp] 144\n\t"	\
 	"LSU0.LDO.64.H v9 %[wp] 152 || LSU1.LDO.64.L v10 %[wp] 160\n\t"	\
-	"LSU0.LDO.64.H v10 %[wp] 168 || LSU1.LDO.64.L v11 %[wp] 176 || CMU.CMZ.i32 %[cnt]\n\t"	\
-	"LSU0.LDO.64.H v11 %[wp] 184 || LSU1.LDO.64.L v12 %[wp] 192 || PEU.PC1C NEQ || BRU.BRA .Lmacloop%=\n\t"	\
+	"LSU0.LDO.64.H v10 %[wp] 168 ||"	\
+	" LSU1.LDO.64.L v11 %[wp] 176 || CMU.CMZ.i32 %[cnt]\n\t"	\
+	"LSU0.LDO.64.H v11 %[wp] 184 || LSU1.LDO.64.L v12 %[wp] 192 ||"	\
+	" PEU.PC1C NEQ || BRU.BRA .Lmacloop%=\n\t"	\
 	"LSU0.LDO.64.H v12 %[wp] 200 || LSU1.LDO.64.L v13 %[wp] 208\n\t"	\
 	"LSU0.LDO.64.H v13 %[wp] 216 || LSU1.LDO.64.L v14 %[wp] 224\n\t"	\
 	"LSU0.LDO.64.H v14 %[wp] 232 || LSU1.LDO.64.L v15 %[wp] 240\n\t"	\
@@ -152,5 +182,9 @@ do {									\
 	  [y0] "+r"(y0), [y1] "+r"(y1), [y2] "+r"(y2), [y3] "+r"(y3),	\
 	  [wp] "+r"(wp), [cnt] "+r"(cnt)				\
 	: [p2] "r"(32 * plane), [one] "r"(one)				\
-	: "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23");						\
+	: "memory",							\
+	  "v0", "v1", "v2", "v3", "v4", "v5", "v6",	\
+	  "v7", "v8", "v9", "v10", "v11", "v12", "v13",	\
+	  "v14", "v15", "v16", "v17", "v18", "v19", "v20",	\
+	  "v21", "v22", "v23");							\
 } while (0)

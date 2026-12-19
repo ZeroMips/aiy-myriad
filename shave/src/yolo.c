@@ -267,6 +267,7 @@ static half8 mac_block(half8 acc, const half8 *x, int plane, int planes,
 	return mac_chain(terms, 1 + 8 * planes);
 }
 
+/** @brief 2 planes for 4 places, as the chip's MAC_PAIR() in macblock.h. */
 #define MAC_PAIR()							\
 	do {								\
 		a0 = mac_block(a0, q, plane, 2, w);			\
@@ -275,6 +276,7 @@ static half8 mac_block(half8 acc, const half8 *x, int plane, int planes,
 		a3 = mac_block(a3, q + 3 * s, plane, 2, w);		\
 	} while (0)
 
+/** @brief 1 plane for 4 places, as the chip's MAC_ONE() in macblock.h. */
 #define MAC_ONE()							\
 	do {								\
 		a0 = mac_block(a0, q, plane, 1, w);			\

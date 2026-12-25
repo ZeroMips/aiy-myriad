@@ -4,8 +4,8 @@ Measurements from the MyriadForge USB-stick project
 ([chadstthomas-svg/myriadforge](https://github.com/chadstthomas-svg/myriadforge)),
 complementing this repo's bonnet work: the same Movidius family through the
 stock runtime instead of bare metal. Both sticks were attached simultaneously
-for the multi-stick rows. Every number below is measured on real silicon; no
-vendor figures. Tools and full verdicts live in the MyriadForge repo.
+for the multi-stick rows. Measurements below are from real silicon, with estimates identified as such;
+no vendor performance figures. Tools and full verdicts live in the MyriadForge repo.
 
 ## Runtime and envelope
 
@@ -22,35 +22,40 @@ vendor figures. Tools and full verdicts live in the MyriadForge repo.
 ## Thermal: the firmware duty-cycles under sustained all-SHAVE load
 
 Per-minute p50/p95/throughput drift over sustained soaks, with a zero-compute
-gap model of the identical input shape as the control (transfer and dispatch
-cancel exactly; if latency climbs while the gap floor stays flat, the clocks
-are thermal-managed, not the USB path). No thermal sensor is exposed
+gap model of the identical input shape as a transfer/dispatch control. A
+stable gap around the onset, combined with an idle recovery, supports a
+clock-side duty-cycle interpretation but does not measure temperature or
+prove a thermal cause. No thermal sensor is exposed
 (`MYRIAD_DEVICE_THERMAL_LEVEL` is NOT_IMPLEMENTED on both runtimes).
 
-- **NCS2 + max-dense graph (0.342 GFLOP in 3.58 ms): no throttling in
-  20 minutes** (steady p50 3.58 ms, p95 4.04–4.14 ms, throughput +2%).
-  The reason is below: the NCE, not the SHAVEs, owns the math.
+- **NCS2 + max-dense graph (0.342 GFLOP in 3.58 ms): no duty-cycle
+  signature in 20 minutes** (steady p50 3.58 ms, p95 3.99–4.14 ms, throughput +2%).
+  The transport-bound interpretation is described below.
 - **NCS1 (MA2450, 12 SHAVEs) + the same dense graph (36.7 GFLOPS on the
   SHAVEs): a thermal duty cycle engages at ~minute 10** — median stays flat
   at 9.98 ms while p95 doubles to ~21.4 ms (bimodal, about half the runs
-  slowed ~2.1×, interleaved), throughput −24%; the gap floor stays flat
-  through the transition; 5 minutes of idle restores cold latency exactly.
+  slowed ~2.1×, interleaved), throughput −24%; the gap floor is ~3.74–3.75 ms around the transition (one later 7.04 ms
+  reading at minute 14); after 5 minutes of idle the cold p50 is 13.59 ms
+  versus 13.40 ms before the run.
 - **NCS1 + MobileNetV2 (14.4 GFLOPS mixed): no throttling in 15 minutes**
   (p95 drift +1.3%). The threshold is utilization-and-time dependent, not a
   clock downgrade the moment the chip is warm.
 - Bonnet cross-check (Dirk Eibach, no heatsink, ~65% SHAVE duty, 20 min):
   no signature (median 231 → 233 ms, p95 234 → 238 ms). "Not reached at
-  this load" — the threshold sits between ~65%-duty sustained and full-dense
-  sustained. Detect it from per-frame timing as a p95/p50 split; the median
+  this load" — the observed signature differs between the tested ~65%-duty bonnet workload
+  and full-dense USB-stick workload; a shared threshold across devices is not
+  established. Detect it from per-frame timing as a p95/p50 split; the median
   hides it (`kit/t_drift.py` in this repo automates that read).
+  [Published timing and gap measurements](https://github.com/chadstthomas-svg/myriadforge/blob/a077ff81b128bdbd0d9bfd55dd35bbfbf80c29cb/tools/ncs1/measurements/thermal-drift.json).
 
 ## The NCE absorbs dense convolutions (transport-bound)
 
 The same dense graph that saturates 12 Myriad-2 SHAVEs (9.98 ms compute)
 runs in **3.58 ms on the NCS2 against a ~3.5 ms gap floor** — the compute
-share is ~0.1–0.2 ms for 0.342 GFLOP, ≈ **1.7 TFLOPS effective**. Dense-conv
-graphs on Myriad X are transport-bound: image-encoder-class workloads are
-compute-free on this silicon, which is why nothing heats up.
+share is estimated at ~0.1–0.2 ms for 0.342 GFLOP (≈ **1.7 TFLOPS** at the
+0.2 ms end of this estimate; not a separately measured compute throughput).
+This dense-conv graph appears transport-bound on Myriad X; the result does
+not establish that all image encoders are transport-bound or generate no heat.
 
 ## Mixed-generation MULTI
 
